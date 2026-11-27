@@ -12,6 +12,9 @@ class PackageName(Enum):
     NINE_CHRONICLES_M = "com.planetariumlabs.ninechroniclesmobile"
     NINE_CHRONICLES_K = "com.planetariumlabs.ninechroniclesmobilek"
     NINE_CHRONICLES_WEB = "com.planetariumlabs.ninechroniclesweb"
+    #: V8(Verse8) 플랫폼 안 9c 웹 게임 — VX 결제(`Store.V8`). 결제 수단 구분은 store 가 하고,
+    #:   이 값은 영수증 `package_name`·CDN 호스트 선택(`cdn_host_map`)에만 쓴다.
+    NINE_CHRONICLES_V8 = "com.planetariumlabs.ninechroniclesv8"
 
 
 class Currency(Enum):
@@ -105,6 +108,21 @@ class Store(IntEnum):
 
         This is redeem code store type.
         This type of store is used for redeem code purchases.
+
+    - **5: `V8` (Verse8 VX payment)**
+
+        VX(Verse8 platform currency) payment made inside the Verse8 platform. The Verse8
+        platform opens the payment dialog and deducts VX; IAP learns about it from the
+        Verse8 external-delivery webhook (`/api/v8/webhook`, HMAC signed) and re-checks the
+        sale against the Verse8 sales API before delivering. Price rows: `Price(store=V8,
+        currency='VX')`. `order_id` = `v8:<verseId>:<saleId>`.
+
+    - **95: `V8_TEST` (Verse8 VX payment, non-mainnet)**
+
+        Same flow on internal/test deployments (the `WEB_TEST` counterpart). Chosen by the
+        deployment stage, not by the client. (95 was only mentioned as a possible future
+        `ONESTORE_TEST` in the note above; that member was never added — if it is ever
+        needed it takes 96.)
     """
     TEST = 0
     APPLE = 1
@@ -115,6 +133,8 @@ class Store(IntEnum):
     GOOGLE_TEST = 92
     WEB_TEST = 93
     REDEEM = 94
+    V8 = 5
+    V8_TEST = 95
 
 
 class ProductType(Enum):
@@ -452,3 +472,28 @@ class GrantStatus(IntEnum):
     PENDING = 0
     GRANTED = 1
     FAILED = 2
+
+
+class V8OrderStatus(IntEnum):
+    """
+    V8(VX) 결제 주문(`v8_order`) 상태. 주문은 게임이 결제 창을 열기 **전에** `/api/v8/intent` 로
+    만든다(V8 알림에는 9c 아바타가 없어서 누구에게 줄지를 미리 묶어 둔다).
+
+    - **0: `PENDING`** 주문 생성, 결제 알림 대기
+    - **5: `PAID`** 결제 알림과 V8 판매가 이 주문에 붙음(지급 진행 중)
+    - **10: `DELIVERED`** 영수증 VALID — 지급 메시지 발행(무료·마일리지 상품은 생성 즉시)
+    - **20: `CANCELED`** 같은 (V8 계정, 상품)의 새 주문으로 대체됨
+    - **30: `EXPIRED`** 결제 대조 시간(30분)이 지남
+    - **91: `FAILED`** 지급 거절(한도·기간·레벨·금액 불일치 등) — 환불 결과는 아래 둘
+    - **92: `REFUNDED`** 지급 거절 뒤 V8 환불 API 성공
+    - **93: `REFUND_FAILED`** 지급 거절 뒤 V8 환불 실패(운영 확인 필요)
+    """
+
+    PENDING = 0
+    PAID = 5
+    DELIVERED = 10
+    CANCELED = 20
+    EXPIRED = 30
+    FAILED = 91
+    REFUNDED = 92
+    REFUND_FAILED = 93

@@ -52,7 +52,9 @@ def validate_web_payment(receipt: Receipt, sess) -> ReceiptDetailSchema:
     # 상품 가격 조회 (스토어 타입 무시하고 첫 번째 가격 사용)
     price = sess.scalar(
         select(Price)
-        .where(Price.product_id == product.id)
+        # V8 VX 가격 행은 제외(purchase.py WEB 분기와 같은 이유)
+        .where(Price.product_id == product.id, Price.currency != "VX", Price.store.notin_((Store.V8, Store.V8_TEST)))
+        .order_by(Price.id)
         .limit(1)
     )
     if not price:

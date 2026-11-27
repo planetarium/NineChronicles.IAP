@@ -44,11 +44,14 @@ from shared.validator.onestore import (
     resolve_host,
 )
 from shared.validator.web import validate_web, validate_web_test
+from shared.schemas.receipt import V8PurchaseSchema
+from shared.utils.v8 import _parse_dt as _v8_dt, validate_v8_sale
 from sqlalchemy import desc, func, or_, select, text
 from sqlalchemy.orm import joinedload, with_loader_criteria
 from starlette.responses import JSONResponse
 
 from app.celery import send_to_worker
+from app.v8_client import get_v8_sales_client
 from app.config import config
 from app.dependencies import session
 from app.exceptions import InsufficientUserDataException, ReceiptNotFoundException
@@ -553,6 +556,19 @@ def request_product(
             .options(joinedload(Product.fungible_item_list))
             .where(Product.active.is_(True), Product.id == product_id)
         )
+    elif receipt_data.store in (Store.V8, Store.V8_TEST):
+        # V8 VX 결제 — /api/v8/webhook 이 판매를 주문에 붙인 뒤 이 함수로 넘긴다(웹 결제와 같은 길).
+        #   영수증을 만들기 전에 끝내야 하는 전제조건이라 raise_error 가 아니라 ValueError 다.
+        if x_iap_packagename != PackageName.NINE_CHRONICLES_V8:
+            raise ValueError(
+                f"Invalid package name for V8 payment: {x_iap_packagename}. Only NINE_CHRONICLES_V8 is allowed."
+            )
+        product = sess.scalar(
+            select(Product)
+            .options(joinedload(Product.fav_list))
+            .options(joinedload(Product.fungible_item_list))
+            .where(Product.active.is_(True), Product.id == product_id)
+        )
     elif receipt_data.store == Store.TEST:
         product = sess.scalar(
             select(Product)
@@ -783,9 +799,12 @@ def request_product(
         )
 
         # 상품 가격 조회 (스토어 타입 무시하고 첫 번째 가격 사용)
+        #   단 V8 VX 가격 행(Price(store=V8, currency=VX))은 제외한다 — 그 행이 먼저 잡히면 VX 정수를
+        #   달러로 읽어 Stripe 금액 대조가 깨진다(V8 결제 도입 때 함께 막음).
         price = sess.scalar(
             select(Price)
-            .where(Price.product_id == product.id)
+            .where(Price.product_id == product.id, Price.currency != "VX", Price.store.notin_((Store.V8, Store.V8_TEST)))
+            .order_by(Price.id)
             .limit(1)
         )
         if not price:
@@ -832,6 +851,57 @@ def request_product(
                 receipt,
                 ValueError(f"Stripe payment validation failed: {msg}"),
             )
+    ## V8 (VX)
+    elif receipt_data.store in (Store.V8, Store.V8_TEST):
+        # validate_web 의 자리 — 결제 상대(V8)가 확인해 준 판매가 이 주문의 결제가 맞는가.
+        if not product:
+            receipt.status = ReceiptStatus.INVALID
+            raise_error(sess, receipt, ValueError(f"Product not found: {product_id}"))
+        price = sess.scalar(
+            select(Price)
+            .where(Price.product_id == product.id, Price.store == Store.V8, Price.currency == "VX")
+            .order_by(Price.id.desc())
+            .limit(1)
+        )
+        if not price or int(price.price) <= 0:
+            receipt.status = ReceiptStatus.INVALID
+            raise_error(sess, receipt, ValueError(f"V8 VX price not found for product {product.id}"))
+        sale_id = str(receipt_data.data.get("saleId") or "")
+        verse_id = str(receipt_data.data.get("verseId") or "")
+        v8_account = str(receipt_data.data.get("v8Account") or "").lower()
+        try:
+            sales = get_v8_sales_client().list_sales(verse_id)
+        except Exception as e:  # 일시 오류 — 영수증을 INVALID 로 굳히지 않는다(웹훅이 5xx 로 재시도)
+            receipt.msg = f"V8 sales lookup failed :: {e}"
+            sess.add(receipt)
+            sess.commit()
+            raise
+        sale = next((x for x in sales if str(x.get("id")) == sale_id), None)
+        success, msg = validate_v8_sale(
+            sale,
+            account=v8_account,
+            sku=product.google_sku,
+            expected_amount_vx=int(price.price),
+            allowed_stages=config.v8_allowed_stages,
+        )
+        if success:
+            purchase = V8PurchaseSchema(
+                orderId=order_id,
+                saleId=sale_id,
+                productId=product.id,
+                sku=product.google_sku,
+                purchaseDate=_v8_dt(sale.get("createdAt")) or datetime.now(timezone.utc),
+                amount=int(round(float(sale.get("unitPrice")))),
+                status=str(sale.get("status")),
+                stage=sale.get("stage"),
+                verseId=verse_id,
+                v8Account=v8_account,
+            )
+            data = dict(receipt_data.data)
+            data.update(**purchase.json_data)
+            receipt.data = data
+            receipt.purchased_at = purchase.purchaseDate
+            receipt.product_id = product.id
     ## Test
     elif receipt_data.store == Store.TEST:
         if config.stage == "mainnet":
