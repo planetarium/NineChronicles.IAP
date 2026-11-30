@@ -421,12 +421,22 @@ class V8DeliveryInProgress(Exception):
 
 
 class V8NeedsReview(Exception):
-    """V8 영수증의 지급 메시지 발행을 시도한 뒤 확정 없이 멈췄다 — 다시 발행하지도 환불하지도 않는다(운영 확인)."""
+    """V8 영수증의 지급 메시지 발행을 시도한 뒤 확정 없이 멈췄다 — 웹훅은 다시 발행하지도 환불하지도 않고 주문을 NEEDS_REVIEW 로 둔다.
+    빠져나가는 길: 운영 재처리(`POST /api/admin/v8/reprocess`)가 영수증 tx_status 가 생기면 DELIVERED 로 닫고(VALID·마일리지 마무리),
+    없으면 유예 뒤 같은 uuid 로 재발행한다(워커 행 잠금이 tx 를 하나로). 환불은 하지 않는다. 시즌패스 상품은 사람 확인."""
 
 
 #: 발행 표시 뒤 이 시간 안이면 "진행 중"(503 → V8 재시도), 넘으면 운영 확인. g2-sync timeoutMs(10초)·재시도 간격(30초~)보다 길게.
 V8_PUBLISH_GRACE_SECONDS = 120
 V8_PUBLISH_MARK = "v8PublishAttemptAt"
+#: 발행 호출 자체가 예외로 끝났다(브로커 확인 실패 — 실제로는 들어갔을 수도 있다). 이 표시가 있으면 재시도가 다시 발행한다
+#:   (같은 uuid 두 번째 메시지는 워커가 영수증 행 잠금으로 멈춘다). 표시(V8_PUBLISH_MARK)는 그대로 남아 환불은 막힌다.
+V8_PUBLISH_RAISED = "v8PublishRaised"
+
+
+def v8_publish_attempted(receipt: Optional[Receipt]) -> bool:
+    """이 V8 영수증으로 지급 부작용(지급 메시지 발행·시즌패스 지급)을 한 번이라도 시도했나 — 그렇다면 환불하지 않는다(운영 확인)."""
+    return bool(receipt is not None and (receipt.data or {}).get(V8_PUBLISH_MARK))
 
 
 def _mark_v8_publish(sess, receipt: Receipt) -> None:
@@ -434,19 +444,20 @@ def _mark_v8_publish(sess, receipt: Receipt) -> None:
     이 뒤에 실패하면 재시도는 '발행됐는지 모름'으로 보고 다시 발행하지 않는다(같은 영수증 uuid 이중 발행 방지)."""
     keep = receipt.status
     receipt.status = ReceiptStatus.VALIDATION_REQUEST
-    receipt.data = {**(receipt.data or {}), V8_PUBLISH_MARK: int(datetime.now(timezone.utc).timestamp())}
+    data = {**(receipt.data or {}), V8_PUBLISH_MARK: int(datetime.now(timezone.utc).timestamp())}
+    data.pop(V8_PUBLISH_RAISED, None)  # 새 시도 — 결과는 다시 모른다
+    receipt.data = data
     sess.add(receipt)
     sess.commit()
     receipt.status = keep
 
 
-def _clear_v8_publish_mark(sess, receipt: Receipt) -> None:
-    """발행 호출 자체가 예외로 끝났다(브로커에 안 들어갔다) — 표시를 지워 재시도가 같은 영수증으로 이어 가게 한다.
-    혹시 들어갔더라도 워커가 영수증 행 잠금으로 같은 uuid 의 두 번째 메시지를 멈춘다(send_product_task)."""
+def _mark_v8_publish_raised(sess, receipt: Receipt) -> None:
+    """발행 호출 자체가 예외로 끝났다 — 들어갔는지 모른다(확인 시간 초과 뒤 실제로 들어간 경우). 표시는 지우지 않고
+    '발행 예외'를 더한다: 재시도는 다시 발행해도 되지만(워커가 같은 uuid 두 번째 메시지를 행 잠금으로 멈춘다,
+    send_product_task), 지급됐을 수 있으니 환불은 하지 않는다(재검증이 거절하면 운영 확인)."""
     sess.rollback()  # 메모리의 상태 복원(위 keep)을 버리고 DB 값(VALIDATION_REQUEST+표시)으로
-    data = dict(receipt.data or {})
-    data.pop(V8_PUBLISH_MARK, None)
-    receipt.data = data
+    receipt.data = {**(receipt.data or {}), V8_PUBLISH_RAISED: True}
     sess.add(receipt)
     sess.commit()
 
@@ -558,16 +569,21 @@ def _request_product(
         ReceiptStatus.VALIDATION_REQUEST,
     ):
         marked = (prev_receipt.data or {}).get(V8_PUBLISH_MARK)
-        if marked:
+        if marked and (prev_receipt.data or {}).get(V8_PUBLISH_RAISED):
+            # 발행 호출이 예외였던 영수증 — 다시 발행한다(워커 행 잠금이 같은 uuid tx 를 하나로). 환불은 막힌 채로(표시 유지).
+            logger.warning(f"[V8_REPUBLISH] receipt {prev_receipt.uuid} publish raised before, resuming (no refund)")
+            resume_receipt = prev_receipt
+        elif marked:
             # 발행을 시도한 뒤 멈춘 영수증 — 발행됐는지 모른다. 다시 발행하지도(이중 지급) 환불하지도(지급+환불) 않는다.
             age = datetime.now(timezone.utc).timestamp() - float(marked)
             if age < V8_PUBLISH_GRACE_SECONDS:
                 raise V8DeliveryInProgress(f"receipt {prev_receipt.uuid} publish attempted {int(age)}s ago")
             logger.error(f"[V8_NEEDS_REVIEW] receipt {prev_receipt.uuid} publish attempted {int(age)}s ago, unconfirmed")
             raise V8NeedsReview(f"receipt {prev_receipt.uuid} publish attempted but unconfirmed")
-        # 발행 전에 멈춘 게 확실한 영수증(표시 없음) — 같은 영수증으로 검증·지급을 이어 간다.
-        logger.warning(f"[V8_RESUME] resuming receipt {prev_receipt.uuid} status={prev_receipt.status.name}")
-        resume_receipt = prev_receipt
+        else:
+            # 발행 전에 멈춘 게 확실한 영수증(표시 없음) — 같은 영수증으로 검증·지급을 이어 간다.
+            logger.warning(f"[V8_RESUME] resuming receipt {prev_receipt.uuid} status={prev_receipt.status.name}")
+            resume_receipt = prev_receipt
     elif prev_receipt:
         logger.debug(f"prev. receipt exists: {prev_receipt.uuid}")
         # This early return exists for idempotency: the same order arriving twice must
@@ -984,8 +1000,12 @@ def _request_product(
                 verseId=verse_id,
                 v8Account=v8_account,
             )
+            prior = receipt.data or {}
             data = dict(receipt_data.data)
             data.update(**purchase.json_data)
+            for k in (V8_PUBLISH_MARK, V8_PUBLISH_RAISED):  # 재개한 영수증의 발행 표시는 지우지 않는다(환불 금지 근거)
+                if k in prior:
+                    data[k] = prior[k]
             receipt.data = data
             receipt.purchased_at = purchase.purchaseDate
             receipt.product_id = product.id
@@ -1080,12 +1100,20 @@ def _request_product(
         fixed_kind = fixed_pass_kind(product.google_sku)
         if fixed_kind:
 
-            def reject_not_granted(reason: str) -> NoReturn:
+            def reject_not_granted(reason: str, transient: bool = False) -> NoReturn:
                 # 시즌패스를 부르기 전이라 지급이 없었음이 확실하다. #497 의 "지급 전 거절"과
                 #   같은 규칙: Google/원스토어는 INVALID(확정 안 함 → 자동환불), Apple/WEB 은
                 #   예전 시즌패스 실패와 같은 모양(VALID+msg, 500).
+                #   V8 은 환불 API 가 있다: 확실한 미지급은 INVALID(→ 웹훅이 VX 환불), 시즌 조회 실패 같은
+                #   일시 오류는 지급 전 상태로 남겨(VALID 로 굳히지 않음) 웹훅 503 → 재시도가 같은 영수증으로 이어 간다.
                 receipt.msg = reason
                 logger.error(f"[FIXED_PASS_REJECTED] {receipt.uuid} :: {reason}")
+                if is_v8:
+                    if transient:
+                        receipt.status = ReceiptStatus.VALIDATION_REQUEST
+                        raise_error(sess, receipt, Exception(reason))
+                    receipt.status = ReceiptStatus.INVALID
+                    raise_error(sess, receipt, ValueError(reason))
                 if receipt.store in DEFERRED_ACK_STORES:
                     receipt.status = ReceiptStatus.INVALID
                     raise_error(sess, receipt, ValueError(reason))
@@ -1111,7 +1139,7 @@ def _request_product(
                     fixed_kind.pass_type, PlanetID(receipt.planet_id), granted_at
                 )
             except SeasonLookupError as e:
-                reject_not_granted(f"season lookup failed :: {e}")
+                reject_not_granted(f"season lookup failed :: {e}", transient=True)
             if window is None:
                 # 결제 시각에 진행 중인 시즌이 없다(경계 공백·시즌 미등록). 회차 SKU 시절에
                 #   끝난 시즌 결제가 /upgrade 404 로 끝나던 것과 같은 결과다.
@@ -1208,9 +1236,15 @@ def _request_product(
             receipt.msg = f"{resp.status_code} :: {resp.text}"
             msg = f"SeasonPass Upgrade Failed: {resp.text}"
             logging.error(msg)
-            if receipt.store in DEFERRED_ACK_STORES and season_pass_rejected_before_grant(
+            if (receipt.store in DEFERRED_ACK_STORES or is_v8) and season_pass_rejected_before_grant(
                 resp.status_code, resp.text
             ):
+                if is_v8:
+                    # 지급이 없었음이 확실하다 — 발행 표시를 지워 웹훅이 VX 를 환불하게 한다.
+                    data = dict(receipt.data or {})
+                    data.pop(V8_PUBLISH_MARK, None)
+                    data.pop(V8_PUBLISH_RAISED, None)
+                    receipt.data = data
                 # 지급이 없었음이 확실하다 → 결제를 확정하지 않고(ack 안 함) INVALID 로 닫는다.
                 #   설정 오류(JWT 시크릿·시계 차이 401, 라우트 404)면 **모든** 시즌패스 결제가
                 #   여기로 와서 조용히 환불된다 — 태그로 급증 알람을 붙일 수 있게 남긴다.
@@ -1263,7 +1297,7 @@ def _request_product(
             task_id = send_to_worker("iap.send_product", send_product_message.model_dump())
         except Exception:
             if is_v8:
-                _clear_v8_publish_mark(sess, receipt)
+                _mark_v8_publish_raised(sess, receipt)
             raise
         logging.debug(
             f"Task for product {receipt.uuid} sent to Celery worker with task_id: {task_id}"

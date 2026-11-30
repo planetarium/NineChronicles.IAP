@@ -79,9 +79,10 @@ Nine Chronicles 인앱결제(IAP) 백엔드. 스토어 영수증을 검증하고
 - `GET /api/v8/orders/{id}` · `POST /api/v8/orders/{id}/cancel` — 같은 토큰 계정만
 - 가격: `Price(store=V8, currency='VX')` = round(USD×100) — `POST /api/admin/prices/v8/sync?dry_run=` 로 맞춘다(가격 CSV 임포트에 store=V8 행도 가능). WEB(스트라이프) 금액 대조·지출 금액 합산은 VX 행을 뺀다
 - 설정: `API_V8_PAYMENT_ENABLED`(긴급 차단, 기본 false)·`API_V8_VERSES`·`API_V8_WEBHOOK_SECRET`·`API_V8_API_BASE`·`API_V8_OWNER_TOKEN`·`API_V8_ALLOWED_STAGES`(메인넷 PROD, 인터널 PROD·PREVIEW)·`API_V8_CORS_ORIGINS`
-- 이중 발행 방지: V8 영수증은 지급 부작용 직전 `data.v8PublishAttemptAt` 커밋 → 재시도에서 표시가 있으면 재발행·환불 없음(120초 안 503 `delivery_in_progress`, 뒤엔 주문 `NEEDS_REVIEW`). 워커는 nonce 잠금 뒤 영수증 행 `FOR UPDATE` 재확인으로 같은 uuid tx 하나만
+- 이중 발행 방지: V8 영수증은 지급 부작용 직전 `data.v8PublishAttemptAt` 커밋 → 재시도에서 표시가 있으면 재발행·환불 없음(120초 안 503 `delivery_in_progress`, 뒤엔 주문 `NEEDS_REVIEW`). 발행 호출이 예외면 `v8PublishRaised` 를 더해 재시도가 다시 발행(환불은 계속 금지). **발행을 한 번이라도 시도한 영수증은 환불하지 않는다** — 재검증이 거절하면 NEEDS_REVIEW. 워커는 nonce 잠금 뒤 영수증 행 `FOR UPDATE` 재확인으로 같은 uuid tx 하나만
+- 패스 상품: 확실한 미지급(시즌 없음·구성품 없음·시즌패스 지급 전 거절)은 INVALID → VX 환불, 시즌 조회 실패는 지급 전 상태로 남겨 503 재시도, 지급 불확실(5xx 등)은 다른 스토어처럼 VALID+msg(환불 없음)
 - 환불: 호출 전 `REFUND_REQUESTED` 커밋, 재시도는 판매 `refundedAt` 으로 정산. 판매 조회는 100개씩 `not_before`(서명 시각 − 대조 창 − 60초)까지
-- 운영(관리자 인증): `GET /api/admin/v8/health`(경보 — 멈춘 PAID·환불 실패·NEEDS_REVIEW·처리 안 된 이벤트), `POST /api/admin/v8/reprocess?dry_run=true`(기본 드라이런 — 이벤트 재처리·재환불·주문 없는 미환불 판매 환불, NEEDS_REVIEW 는 보고만). g2-sync 쪽 소진(maxRetry 5 ≈ 7.5분)분은 우리 DB 에 본문이 있으면 reprocess, 없으면 g2-sync `manualRetryClaim → redeliverForPurchase` 재전달(V8 팀)
+- 운영(관리자 인증): `GET /api/admin/v8/health`(경보 — 멈춘 PAID·환불 실패·NEEDS_REVIEW·처리 안 된 이벤트), `POST /api/admin/v8/reprocess?dry_run=true`(기본 드라이런 — 이벤트 재처리, 주문·주문 없는 결제의 환불 실패 재환불, NEEDS_REVIEW 는 tx_status 가 있으면 DELIVERED 로 닫고 없으면 유예 뒤 같은 uuid 재발행(환불 없음, 시즌패스는 사람 확인), 주문 없는 미환불 판매는 (계정, 상품) 잠금 안 재확인·이벤트 선점 뒤 환불). g2-sync 쪽 소진(maxRetry 5 ≈ 7.5분)분은 우리 DB 에 본문이 있으면 reprocess, 없으면 g2-sync `manualRetryClaim → redeliverForPurchase` 재전달(V8 팀)
 - 로컬 끝까지 시험(가짜 V8 서버·외부 전달 흉내·지급 큐 대역, 실제 결제·tx 없음): `bash scripts/v8/e2e_local.sh`
 
 ### 기타

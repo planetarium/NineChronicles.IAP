@@ -714,9 +714,9 @@ class TestReReviewRegressions:
         w4, _ = webhook_request(client, sku=p.google_sku, event_id=eid)
         assert w4.json()["result"] == "needs_review" and client.send_mock.call_count == 1
 
-    def test_publish_raised_clears_mark_and_resumes(self, client, db_session, fake_sales):
-        """발행 호출 자체가 예외(브로커에 안 들어감) → 표시를 지워 재시도가 같은 영수증으로 지급(test_A 와 같은 흐름)."""
-        from app.api.purchase import V8_PUBLISH_MARK
+    def test_publish_raised_keeps_mark_and_resumes(self, client, db_session, fake_sales):
+        """발행 호출 자체가 예외 → 표시는 남기고 '발행 예외'를 더한다 → 재시도는 같은 영수증으로 다시 발행해 지급(환불 없음)."""
+        from app.api.purchase import V8_PUBLISH_MARK, V8_PUBLISH_RAISED
 
         p = make_product(db_session)
         intent(client, p)
@@ -725,7 +725,13 @@ class TestReReviewRegressions:
         w, eid = webhook_request(client, sku=p.google_sku)
         assert w.status_code == 503
         r = db_session.scalar(select(Receipt).where(Receipt.order_id == f"v8:{VERSE}:{sid}"))
-        assert r.status == ReceiptStatus.VALIDATION_REQUEST and V8_PUBLISH_MARK not in (r.data or {})
+        assert r.status == ReceiptStatus.VALIDATION_REQUEST
+        assert r.data.get(V8_PUBLISH_MARK) and r.data.get(V8_PUBLISH_RAISED) is True
+        client.send_mock.side_effect = None
+        w2, _ = webhook_request(client, sku=p.google_sku, event_id=eid)
+        assert w2.json()["result"] == "delivered" and fake_sales.refunds == []
+        db_session.expire_all()
+        assert V8_PUBLISH_RAISED not in r.data and r.data.get(V8_PUBLISH_MARK)
 
     def test_G_refund_crash_then_retry_settles_by_refunded_at(self, client, db_session, fake_sales):
         """🟢 환불 HTTP 는 성공했는데 그 뒤 죽음 → 주문은 REFUND_REQUESTED 로 남고, 재시도는 판매의 refundedAt 을 보고
@@ -903,3 +909,248 @@ class TestSalesPaging:
             assert c.get_sale("v", 230)["id"] == 230 and calls == [1, 2, 3]
             calls.clear()
             assert len(c.list_sales("v")) == 100 and calls == [1]
+
+
+# ───────────────────────────────────────────── 세 번째 리뷰(11/30) 회귀
+
+
+def _flaky_mileage(pm):
+    orig = pm.upsert_mileage
+    n = {"c": 0}
+
+    def flaky(*a, **k):
+        n["c"] += 1
+        if n["c"] == 1:
+            raise RuntimeError("db blip after publish")
+        return orig(*a, **k)
+
+    return flaky
+
+
+class TestThirdReview:
+    def test_H_needs_review_closes_when_worker_delivered(self, client, db_session, fake_sales, admin_headers):
+        """🟡2 NEEDS_REVIEW 를 빠져나갈 길 — 워커가 결국 지급(tx_status)하면 재처리가 DELIVERED 로 닫고 VALID·마일리지 마무리."""
+        import app.api.purchase as pm
+        from shared.enums import TxStatus
+
+        p = make_product(db_session)
+        intent(client, p)
+        sid = fake_sales.add(p.google_sku, 299)
+        key = f"v8:{VERSE}:{sid}"
+        with patch.object(pm, "upsert_mileage", side_effect=_flaky_mileage(pm)):
+            w, eid = webhook_request(client, sku=p.google_sku)
+            _age_publish_mark(db_session, key, 500)
+            w3, _ = webhook_request(client, sku=p.google_sku, event_id=eid)
+        assert w3.json()["result"] == "needs_review"
+        r = db_session.scalar(select(Receipt).where(Receipt.order_id == key))
+        assert r.status == ReceiptStatus.VALIDATION_REQUEST and r.mileage_result in (None, 0)
+        r.tx_status = TxStatus.STAGED
+        r.tx_id = "abc"  # 워커가 결국 지급
+        db_session.commit()
+        run = client.post("/api/admin/v8/reprocess?dry_run=false", headers=admin_headers).json()
+        assert {"action": "settle_needs_review", "orderId": run["actions"][0]["orderId"], "plan": "close_delivered",
+                "result": "delivered"} in run["actions"], run
+        w4, _ = webhook_request(client, sku=p.google_sku, event_id=eid)
+        assert w4.json()["result"] == "delivered"
+        db_session.expire_all()
+        o = db_session.scalar(select(V8Order).where(V8Order.verse_id == VERSE))
+        assert o.status == V8OrderStatus.DELIVERED
+        assert r.status == ReceiptStatus.VALID and r.mileage_result == 48
+        assert db_session.scalar(select(Mileage).where(Mileage.agent_addr == AGENT)).mileage == 48
+        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
+        assert h["ok"] is True, h
+        assert fake_sales.refunds == []
+
+    def test_needs_review_republishes_after_grace_without_refund(self, client, db_session, fake_sales, admin_headers):
+        """🟡2 tx 가 아직 없으면 유예 뒤 같은 uuid 로 재발행(환불 없음). 유예 안이면 기다린다. 웹훅 재전달이 tx 를 보고 닫는다."""
+        import app.api.purchase as pm
+        from shared.enums import TxStatus
+
+        p = make_product(db_session)
+        intent(client, p)
+        sid = fake_sales.add(p.google_sku, 299)
+        key = f"v8:{VERSE}:{sid}"
+        with patch.object(pm, "upsert_mileage", side_effect=_flaky_mileage(pm)):
+            w, eid = webhook_request(client, sku=p.google_sku)
+            _age_publish_mark(db_session, key, 500)
+            assert webhook_request(client, sku=p.google_sku, event_id=eid)[0].json()["result"] == "needs_review"
+        assert client.send_mock.call_count == 1
+        dry = client.post("/api/admin/v8/reprocess", headers=admin_headers).json()
+        assert [a.get("plan") for a in dry["actions"]] == ["republish"] and client.send_mock.call_count == 1
+        run = client.post("/api/admin/v8/reprocess?dry_run=false", headers=admin_headers).json()
+        assert run["actions"][0]["result"] == "republished"
+        assert client.send_mock.call_count == 2 and client.send_mock.call_args_list[0] == client.send_mock.call_args_list[1]
+        # 바로 다시 돌리면 유예 안 — 연달아 발행하지 않는다
+        again = client.post("/api/admin/v8/reprocess?dry_run=false", headers=admin_headers).json()
+        assert again["actions"] == [] and client.send_mock.call_count == 2
+        r = db_session.scalar(select(Receipt).where(Receipt.order_id == key))
+        r.tx_status = TxStatus.STAGED
+        db_session.commit()
+        run2 = client.post("/api/admin/v8/reprocess?dry_run=false", headers=admin_headers).json()
+        assert any(a.get("result") == "delivered" for a in run2["actions"]), run2
+        assert fake_sales.refunds == []
+
+    def test_I_publish_raised_but_enqueued_then_reject_is_not_refunded(self, client, db_session, fake_sales):
+        """🟡1 발행 호출은 예외였지만 실제로 큐에 들어감 → 재시도 때 재검증이 거절(판매 기간 종료) → 환불하지 않고 NEEDS_REVIEW."""
+        p = make_product(db_session)
+        intent(client, p)
+        fake_sales.add(p.google_sku, 299)
+        enq = []
+
+        def enqueued_then_raise(name, msg):
+            enq.append(msg)
+            raise RuntimeError("publish confirm timeout")
+
+        client.send_mock.side_effect = enqueued_then_raise
+        w, eid = webhook_request(client, sku=p.google_sku)
+        assert w.status_code == 503 and len(enq) == 1
+        client.send_mock.side_effect = None
+        p.close_timestamp = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db_session.commit()
+        w2, _ = webhook_request(client, sku=p.google_sku, event_id=eid)
+        assert w2.status_code == 200 and w2.json()["result"] == "needs_review", w2.text
+        assert fake_sales.refunds == []
+        db_session.expire_all()
+        o = db_session.scalar(select(V8Order).where(V8Order.verse_id == VERSE))
+        assert o.status == V8OrderStatus.NEEDS_REVIEW
+
+    def test_J_orderless_refund_failure_is_alerted_and_retried(self, client, db_session, fake_sales, admin_headers):
+        """🟡3 주문 없는 결제의 환불 실패도 health 경보·reprocess 재환불 대상."""
+        p = make_product(db_session)
+        sid = fake_sales.add(p.google_sku, 299)
+        fake_sales.fail_refund = True
+        w, _ = webhook_request(client, sku=p.google_sku)
+        assert w.json()["result"] == "no_order_refund_failed"
+        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
+        assert h["ok"] is False and [e["saleId"] for e in h["refundFailedEvents"]] == [sid]
+        fake_sales.fail_refund = False
+        run = client.post("/api/admin/v8/reprocess?dry_run=false", headers=admin_headers).json()
+        assert {"action": "retry_orderless_refund", "eventId": run["actions"][0]["eventId"], "saleId": sid,
+                "result": "refunded"} in run["actions"], run
+        assert fake_sales.refunds == [sid]
+        assert client.get("/api/admin/v8/health", headers=admin_headers).json()["ok"] is True
+
+    def test_orphan_rechecked_under_lock_and_stage_filtered(self, client, db_session, fake_sales, admin_headers, monkeypatch):
+        """🟡4 orphan 환불은 (계정, 상품) 잠금 안에서 다시 확인 — 그사이 다른 처리가 판매를 쓰면 건너뛴다. 허용 stage 만."""
+        import app.api.v8 as v8mod
+
+        old = datetime.now(timezone.utc) - timedelta(hours=1)
+        taken = fake_sales.add("g_pkg_other", 500, created=old)
+        preview = fake_sales.add("g_pkg_other", 500, created=old, stage="PREVIEW")
+        free = fake_sales.add("g_pkg_other2", 500, created=old)
+        real = v8mod._used_sale_ids
+        calls = {"n": 0}
+
+        def stale_then_real(sess, verse, ids):
+            calls["n"] += 1
+            if calls["n"] == 1:  # 목록을 볼 때는 아직 안 쓰였다
+                db_session.add(V8Event(event_id="concurrent", verse_id=VERSE, payload={}, sale_id=taken))
+                db_session.commit()
+                return set()
+            return real(sess, verse, ids)
+
+        monkeypatch.setattr(v8mod, "_used_sale_ids", stale_then_real)
+        run = client.post("/api/admin/v8/reprocess?dry_run=false", headers=admin_headers).json()
+        res = {a["saleId"]: a["result"] for a in run["actions"] if a["action"] == "refund_orphan_sale"}
+        assert res == {taken: "skipped_used", free: "refunded"}, run
+        assert fake_sales.refunds == [free] and preview not in res
+        ev = db_session.scalar(select(V8Event).where(V8Event.sale_id == free))
+        assert ev.payload["eventType"] == "v8.orphan_refund" and ev.payload["eventId"] == ev.event_id
+
+    def test_orphan_event_left_mid_refund_is_finished(self, client, db_session, fake_sales, admin_headers):
+        """🟢 orphan 선점 기록 뒤 죽었으면(처리 안 된 orphan 이벤트) 재처리가 환불을 마무리한다."""
+        sid = fake_sales.add("g_pkg_other", 500, created=datetime.now(timezone.utc) - timedelta(hours=1))
+        ev_id = f"orphan:{VERSE}:{sid}"
+        db_session.add(V8Event(event_id=ev_id, verse_id=VERSE, sale_id=sid, payload={
+            "eventId": ev_id, "eventType": "v8.orphan_refund", "verseId": VERSE, "saleId": sid}))
+        db_session.commit()
+        db_session.execute(V8Event.__table__.update().values(created_at=datetime.now(timezone.utc) - timedelta(hours=1)))
+        db_session.commit()
+        run = client.post("/api/admin/v8/reprocess?dry_run=false", headers=admin_headers).json()
+        assert [(a["action"], a.get("result")) for a in run["actions"]] == [("finish_orphan_refund", "refunded")], run
+        assert fake_sales.refunds == [sid]
+
+
+class TestV8PassProducts:
+    """🟡5 원작 모바일 상점이 파는 패스 — V8 은 환불 API 가 있으므로 확실한 미지급은 환불, 일시 오류는 503 재시도."""
+
+    SKU = "g_pkg_couragepasspremium"  # 고정 SKU
+
+    @pytest.fixture
+    def pass_env(self, db_session, monkeypatch):
+        import app.api.purchase as pm
+        from app.fixed_pass import SeasonWindow
+
+        now = datetime.now(timezone.utc)
+        comp = make_product(db_session, sku="g_pkg_couragepass36premium", vx=None)
+        state = {"window": SeasonWindow(36, now - timedelta(days=10), now + timedelta(days=20)), "component": comp,
+                 "resp": (200, "ok"), "posts": 0}
+
+        def fetch(pass_type, planet_id, at=None):
+            if isinstance(state["window"], Exception):
+                raise state["window"]
+            return state["window"]
+
+        class Resp:
+            def __init__(self, code, text):
+                self.status_code, self.text = code, text
+
+        def post(url, *a, **k):
+            state["posts"] += 1
+            return Resp(*state["resp"])
+
+        monkeypatch.setattr(pm, "fetch_season_for_purchase", fetch)
+        monkeypatch.setattr(pm, "find_component_product", lambda *a, **k: state["component"])
+        monkeypatch.setattr(pm.requests, "post", post)
+        return state
+
+    def _buy(self, client, db_session, fake_sales):
+        p = make_product(db_session, sku=self.SKU, account_limit=None)
+        intent(client, p)
+        sid = fake_sales.add(p.google_sku, 299)
+        return p, sid
+
+    def test_delivered(self, client, db_session, fake_sales, pass_env):
+        p, sid = self._buy(client, db_session, fake_sales)
+        w, _ = webhook_request(client, sku=p.google_sku)
+        assert w.json()["result"] == "delivered" and pass_env["posts"] == 1 and fake_sales.refunds == []
+
+    def test_season_lookup_failure_is_retried_not_delivered(self, client, db_session, fake_sales, pass_env):
+        from app.fixed_pass import SeasonLookupError
+
+        p, sid = self._buy(client, db_session, fake_sales)
+        good = pass_env["window"]
+        pass_env["window"] = SeasonLookupError("timeout")
+        w, eid = webhook_request(client, sku=p.google_sku)
+        assert w.status_code == 503 and w.json()["result"] == "delivery_error", w.text
+        r = db_session.scalar(select(Receipt).where(Receipt.order_id == f"v8:{VERSE}:{sid}"))
+        assert r.status == ReceiptStatus.VALIDATION_REQUEST and pass_env["posts"] == 0
+        o = db_session.scalar(select(V8Order).where(V8Order.verse_id == VERSE))
+        assert o.status == V8OrderStatus.PAID
+        pass_env["window"] = good
+        w2, _ = webhook_request(client, sku=p.google_sku, event_id=eid)
+        assert w2.json()["result"] == "delivered" and pass_env["posts"] == 1 and fake_sales.refunds == []
+
+    @pytest.mark.parametrize("case", ["no_season", "no_component", "rejected_before_grant"])
+    def test_certain_not_granted_is_refunded(self, client, db_session, fake_sales, pass_env, case):
+        p, sid = self._buy(client, db_session, fake_sales)
+        if case == "no_season":
+            pass_env["window"] = None
+        elif case == "no_component":
+            pass_env["component"] = None
+        else:
+            pass_env["resp"] = (500, "InvalidUpgradeRequestError: Duplicated purchase")
+        w, _ = webhook_request(client, sku=p.google_sku)
+        assert w.json()["result"] == "rejected_refunded", w.text
+        assert fake_sales.refunds == [sid]
+        r = db_session.scalar(select(Receipt).where(Receipt.order_id == f"v8:{VERSE}:{sid}"))
+        assert r.status == ReceiptStatus.INVALID
+
+    def test_uncertain_grant_is_not_refunded(self, client, db_session, fake_sales, pass_env):
+        """지급 여부 불확실(5xx 일반 오류) — 환불하지 않는다(다른 스토어와 같은 VALID+msg)."""
+        p, sid = self._buy(client, db_session, fake_sales)
+        pass_env["resp"] = (502, "bad gateway")
+        w, eid = webhook_request(client, sku=p.google_sku)
+        assert w.status_code == 503
+        w2, _ = webhook_request(client, sku=p.google_sku, event_id=eid)
+        assert w2.json()["result"] in ("delivered", "needs_review") and fake_sales.refunds == []
