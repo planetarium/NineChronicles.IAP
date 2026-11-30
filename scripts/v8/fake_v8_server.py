@@ -6,7 +6,8 @@ g2-sync 와 같은 모양:
   POST /v1/vx-shop-items/sales/{saleId}/refund         → 200 {refunded: true}  (상태 refunded, refundedAt 기록)
 시험 조작:
   POST /__fake/purchase {verseId, account, productId, unitPrice, stage?}  → 판매 하나 추가("V8 결제 창에서 결제했다")
-  POST /__fake/pay      {같은 값}  → 판매 추가 + g2-sync 처럼 서명한 결제 알림을 IAP 로(--webhook, 비밀은 env V8_WEBHOOK_SECRET)
+  POST /__fake/pay      {같은 값, clientReference?}  → 판매 추가 + g2-sync 처럼 서명한 결제 알림(purchaseId·clientReference 포함)을
+                                     IAP 로(--webhook, 비밀은 env V8_WEBHOOK_SECRET)
                                      — 웹 개발 화면의 "가짜 결제 알림 보내기" 단추가 부른다(CORS: --cors 출처만)
   GET  /__fake/state                                                      → {sales, refunds}
 
@@ -31,7 +32,8 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
-def _send_webhook(url: str, verse: str, account: str, product: str, stage: str, retries: int = 4) -> list:
+def _send_webhook(url: str, verse: str, account: str, product: str, stage: str, retries: int = 4,
+                  purchase_id: int | None = None, client_reference: str | None = None) -> list:
     """g2-sync externalTrigger 와 같은 본문·서명. 2xx 아니면 짧게 재시도(운영 30초×2ⁿ)."""
     import hashlib
     import hmac
@@ -44,7 +46,8 @@ def _send_webhook(url: str, verse: str, account: str, product: str, stage: str, 
     secret = os.environ.get("V8_WEBHOOK_SECRET", "")
     eid = str(uuid.uuid4())
     raw = json.dumps({"eventId": eid, "eventType": "vx_shop.purchase", "verseId": verse, "account": account,
-                      "productId": product, "quantity": 1, "stage": stage, "timestamp": int(time.time())}).encode()
+                      "productId": product, "quantity": 1, "stage": stage, "timestamp": int(time.time()),
+                      "purchaseId": purchase_id, "clientReference": client_reference}).encode()
     tries = []
     for n in range(retries + 1):
         ts = str(int(time.time()))
@@ -140,7 +143,8 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/__fake/pay":
                 if not self.server.webhook:
                     return self._json(400, {"error": "--webhook not set"})
-                tries = _send_webhook(self.server.webhook, b["verseId"], b["account"], b["productId"], b.get("stage", "PROD"))
+                tries = _send_webhook(self.server.webhook, b["verseId"], b["account"], b["productId"], b.get("stage", "PROD"),
+                                      purchase_id=sid, client_reference=b.get("clientReference") or None)
                 return self._json(200, {"saleId": str(sid), "webhook": tries})
             return self._json(200, {"saleId": str(sid)})
         self._json(404, {"error": "not found"})

@@ -85,5 +85,22 @@ echo "8) PREVIEW 결제(인터널 설정: PROD·PREVIEW 허용)"
 R=$(intent $P01); OID3=$(echo "$R" | jget "['orderId']")
 OUT=$(sim --product g_pkg_v8e2e01 --price 299 --stage PREVIEW --fake-v8 $FAKE --max-retry 1); echo "$OUT" | grep -Eq '"result": ?"delivered"' && ok "PREVIEW delivered" || ng "$OUT"
 
+echo "9) 참조값(clientReference = 주문 id)·purchaseId 가 실린 알림 → 그 주문·그 판매로 지급"
+R=$(intent $P01); OID4=$(echo "$R" | jget "['orderId']")
+OUT=$(sim --product g_pkg_v8e2e01 --price 299 --fake-v8 $FAKE --client-reference $OID4 --max-retry 1)
+echo "$OUT" | grep -Eq '"result": ?"delivered"' && echo "$OUT" | grep -q "$OID4" && ok "참조 주문 delivered" || ng "$OUT"
+[ "$(order $OID4 | jget "['status']")" = DELIVERED ] && ok "참조 주문 DELIVERED" || ng "$(order $OID4)"
+
+echo "10) 참조값이 다른 상품의 주문 → 지급·환불 없이 needs_review"
+G0=$(grants); RF0=$(curl -s $FAKE/__fake/state | jget "['refunds'].__len__()")
+R=$(intent $P01); OID5=$(echo "$R" | jget "['orderId']")
+OUT=$(sim --product g_pkg_v8e2e02 --price 199 --fake-v8 $FAKE --client-reference $OID5 --max-retry 0)
+echo "$OUT" | grep -Eq '"result": ?"needs_review"' && echo "$OUT" | grep -q reference_mismatch && ok "needs_review(reference_mismatch)" || ng "$OUT"
+[ "$(grants)" = "$G0" ] && [ "$(curl -s $FAKE/__fake/state | jget "['refunds'].__len__()")" = "$RF0" ] && ok "지급·환불 없음" || ng "지급 $(grants) / 환불 기록"
+[ "$(order $OID5 | jget "['status']")" = PENDING ] && ok "참조 주문은 그대로 PENDING" || ng "$(order $OID5)"
+
+echo "11) 예전 본문(키 없음) → 예전 (계정·상품·시간) 대조로 지급"
+OUT=$(sim --product g_pkg_v8e2e01 --price 299 --fake-v8 $FAKE --legacy --max-retry 1); echo "$OUT" | grep -Eq '"result": ?"delivered"' && echo "$OUT" | grep -q "$OID5" && ok "예전 본문 delivered(대기 주문)" || ng "$OUT"
+
 echo; echo "결과: 통과 $PASS / 실패 $FAIL"
 [ $FAIL = 0 ] || { echo "--- api.log"; tail -30 $WORK/api.log; exit 1; }

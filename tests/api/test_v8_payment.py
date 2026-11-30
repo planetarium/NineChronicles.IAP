@@ -99,12 +99,15 @@ def game_token(account=None, verse=VERSE, exp=None, signer=SIGNER, extra=None, r
     return base64.b64encode(json.dumps({"msg": msg, "signature": sig if sig.startswith("0x") else "0x" + sig}).encode()).decode()
 
 
-def webhook_request(client, *, sku, account=None, stage="PROD", event_id=None, ts=None, secret=SECRET, quantity=1, sig=None):
+def webhook_request(client, *, sku, account=None, stage="PROD", event_id=None, ts=None, secret=SECRET, quantity=1, sig=None,
+                    extra=None):
     eid = event_id or str(uuid4())
     t = ts if ts is not None else int(time.time())
-    body = json.dumps({"eventId": eid, "eventType": "vx_shop.purchase", "verseId": VERSE,
-                       "account": account or PLAYER.address, "productId": sku, "quantity": quantity,
-                       "stage": stage, "timestamp": t}).encode()
+    payload = {"eventId": eid, "eventType": "vx_shop.purchase", "verseId": VERSE,
+               "account": account or PLAYER.address, "productId": sku, "quantity": quantity,
+               "stage": stage, "timestamp": t}
+    payload.update(extra or {})  # g2-sync 참조값 PR 이후: purchaseId·clientReference
+    body = json.dumps(payload).encode()
     headers = {"Content-Type": "application/json", "X-V8-Event-Id": eid, "X-V8-Timestamp": str(t),
                "X-V8-Signature": sig or sign_webhook(secret, t, body)}
     return client.post("/api/v8/webhook", content=body, headers=headers), eid
@@ -1265,3 +1268,103 @@ class TestFourthReview:
         res = {a["saleId"]: a["result"] for a in run["actions"] if a["action"] == "refund_orphan_sale"}
         assert res == {busy: "skipped_lock_timeout", free: "refunded"}, run
         assert fake_sales.refunds == [free]
+
+
+class TestClientReference:
+    """g2-sync 참조값 PR: 알림 본문의 clientReference(= 우리 주문 id)·purchaseId(V8 판매 id).
+    참조값이 있으면 그 주문으로, purchaseId 로 그 판매만 재확인. 참조 주문의 계정·상품이 다르면 지급·환불 없이 needs_review."""
+
+    def _ref(self, sale_id, order_id):
+        return {"purchaseId": int(sale_id), "clientReference": order_id}
+
+    def test_reference_picks_that_order_and_that_sale(self, client, db_session, fake_sales):
+        p = make_product(db_session)
+        p2 = make_product(db_session, sku="g_pkg_v8test02")
+        intent(client, p2)  # 다른 상품 주문(대조 대상 아님)
+        oid = intent(client, p).json()["orderId"]
+        older = fake_sales.add(p.google_sku, 299)  # 같은 계정·상품의 다른(먼저 난) 판매 — 이 알림 것이 아니다
+        sid = fake_sales.add(p.google_sku, 299)
+        w, eid = webhook_request(client, sku=p.google_sku, extra=self._ref(sid, oid))
+        assert w.status_code == 200 and w.json()["result"] == "delivered", w.text
+        assert w.json()["orderId"] == oid
+        order = db_session.scalar(select(V8Order).where(V8Order.uuid == oid))
+        assert order.status == V8OrderStatus.DELIVERED and order.sale_id == sid and order.event_id == eid
+        assert older != sid and db_session.scalar(select(V8Order).where(V8Order.sale_id == older)) is None
+        client.send_mock.assert_called_once()
+
+    def test_reference_survives_a_cancelled_order(self, client, db_session, fake_sales):
+        """창을 닫아 취소된 주문도 참조값이 가리키면 그대로 붙는다(예전 대조와 같은 MATCHABLE 규칙)."""
+        p = make_product(db_session)
+        oid = intent(client, p).json()["orderId"]
+        assert client.post(f"/api/v8/orders/{oid}/cancel", headers={"X-V8-Auth": game_token()}).status_code == 200
+        sid = fake_sales.add(p.google_sku, 299)
+        w, _ = webhook_request(client, sku=p.google_sku, extra=self._ref(sid, oid))
+        assert w.json()["result"] == "delivered" and w.json()["orderId"] == oid
+
+    def test_reference_to_another_accounts_order_is_needs_review(self, client, db_session, fake_sales, admin_headers):
+        p = make_product(db_session)
+        victim = Account.create()
+        vid = intent(client, p, token=game_token(account=victim.address)).json()["orderId"]
+        sid = fake_sales.add(p.google_sku, 299)  # PLAYER 가 결제하면서 남의 주문 id 를 참조값으로
+        w, eid = webhook_request(client, sku=p.google_sku, extra=self._ref(sid, vid))
+        assert w.status_code == 200 and w.json()["result"] == "needs_review", w.text
+        assert w.json()["reason"] == "reference_mismatch"
+        client.send_mock.assert_not_called()
+        assert fake_sales.refunds == []
+        victim_order = db_session.scalar(select(V8Order).where(V8Order.uuid == vid))
+        assert victim_order.status == V8OrderStatus.PENDING and victim_order.sale_id is None  # 참조 주문은 건드리지 않는다
+        ev = db_session.scalar(select(V8Event).where(V8Event.event_id == eid))
+        assert ev.result == "needs_review" and ev.order_id is None and ev.sale_id == sid
+        # 재전송은 같은 결과(멱등), 경보에 뜨고, 재처리(환불·orphan)도 손대지 않는다
+        assert webhook_request(client, sku=p.google_sku, event_id=eid, extra=self._ref(sid, vid))[0].json()["duplicate"] is True
+        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
+        assert h["ok"] is False and [e["eventId"] for e in h["needsReviewEvents"]] == [eid]
+        assert h["needsReviewEvents"][0]["clientReference"] == vid
+        db_session.execute(V8Event.__table__.update().values(created_at=datetime.now(timezone.utc) - timedelta(hours=1)))
+        db_session.commit()
+        fake_sales.sales[0]["createdAt"] = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        run = client.post("/api/admin/v8/reprocess?dry_run=false", headers=admin_headers).json()
+        assert run["actions"] == [] and fake_sales.refunds == []
+
+    def test_reference_to_another_products_order_is_needs_review(self, client, db_session, fake_sales):
+        p = make_product(db_session)
+        p2 = make_product(db_session, sku="g_pkg_v8test02")
+        oid2 = intent(client, p2).json()["orderId"]
+        sid = fake_sales.add(p.google_sku, 299)
+        w, _ = webhook_request(client, sku=p.google_sku, extra=self._ref(sid, oid2))
+        assert w.json()["result"] == "needs_review" and w.json()["reason"] == "reference_mismatch"
+        client.send_mock.assert_not_called()
+        assert fake_sales.refunds == []
+        assert db_session.scalar(select(V8Order).where(V8Order.uuid == oid2)).status == V8OrderStatus.PENDING
+
+    def test_unknown_reference_falls_back_to_account_product_time(self, client, db_session, fake_sales):
+        p = make_product(db_session)
+        oid = intent(client, p).json()["orderId"]
+        for ref in (str(uuid4()), "not-a-uuid:123"):
+            sid = fake_sales.add(p.google_sku, 299)
+            w, _ = webhook_request(client, sku=p.google_sku, extra=self._ref(sid, ref))
+            if ref.startswith("not"):
+                # 첫 알림이 주문을 가져갔다 → 두 번째는 주문 없는 결제(예전과 같은 결과)
+                assert w.json()["result"] == "no_order_refunded" and fake_sales.refunds == [sid]
+            else:
+                assert w.json()["result"] == "delivered" and w.json()["orderId"] == oid
+
+    def test_purchase_id_not_visible_is_retried_not_swapped(self, client, db_session, fake_sales):
+        """purchaseId 판매가 아직 안 보이면 같은 계정·상품의 다른 판매로 바꿔 쓰지 않고 503(재시도)."""
+        p = make_product(db_session)
+        oid = intent(client, p).json()["orderId"]
+        other = fake_sales.add(p.google_sku, 299)
+        w, eid = webhook_request(client, sku=p.google_sku, extra={"purchaseId": 999999, "clientReference": oid})
+        assert w.status_code == 503 and w.json()["result"] == "sale_not_visible"
+        client.send_mock.assert_not_called()
+        fake_sales.sales.append({**fake_sales.sales[0], "id": 999999})
+        w, _ = webhook_request(client, sku=p.google_sku, event_id=eid, extra={"purchaseId": 999999, "clientReference": oid})
+        assert w.json()["result"] == "delivered"
+        assert db_session.scalar(select(V8Order).where(V8Order.uuid == oid)).sale_id == "999999" != other
+
+    def test_old_payload_without_new_keys_is_unchanged(self, client, db_session, fake_sales):
+        p = make_product(db_session)
+        oid = intent(client, p).json()["orderId"]
+        fake_sales.add(p.google_sku, 299)
+        w, _ = webhook_request(client, sku=p.google_sku, extra={"clientReference": None})
+        assert w.json()["result"] == "delivered" and w.json()["orderId"] == oid

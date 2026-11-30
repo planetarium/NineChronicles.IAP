@@ -11,9 +11,12 @@ V8(Verse8) VX 결제 연동 — 9c 웹 게임(V8 iframe)의 모바일 상점.
 스트라이프 웹 결제(WEB)에서 가져온 규칙: 상품 번호(Product.id)·가격표(Price 행)·구매 한도(check_purchase_limit)·
 마일리지(upsert_mileage)·지급(send_product)·중복 방지((store, order_id) lock)·실패 시 환불. 결제 창·차감은 V8 이 한다.
 
-V8 알림 본문에는 9c 아바타·purchaseId·참조값이 없다 → 결제 전에 주문으로 묶고, 알림을 (V8 계정, 상품, 시간)으로
-주문에 붙인 뒤, 판매 id 는 V8 판매 조회에서 찾는다. 같은 (계정, 상품)의 대기 주문은 1개(스트라이프와 같은 규칙)라
-보통 후보가 하나다. 본문에 `ref`(주문 id)가 오면(g2-sync·vibe PR 제안) 그것을 우선한다.
+V8 알림 본문에는 9c 아바타가 없다 → 결제 전에 주문으로 묶는다. 알림을 주문에 붙이는 방법은 둘:
+  - 본문에 `clientReference`(게임이 결제 창에 넘긴 우리 주문 id — g2-sync·verse8-vibe 참조값 PR)가 있으면 그 주문으로.
+    계정·상품·verse 가 알림과 다르면 지급·환불하지 않고 이벤트를 needs_review 로 남긴다(운영 확인, 참조 주문은 그대로).
+  - 없으면(참조값 이전 알림·참조값 없이 연 결제 창) 예전대로 (V8 계정, 상품, 시간). 같은 (계정, 상품)의 대기 주문은
+    1개(스트라이프와 같은 규칙)라 보통 후보가 하나다.
+판매는 V8 판매 조회로 재확인한다. 본문에 `purchaseId`(V8 판매 id)가 있으면 그 판매만 후보로 본다(없으면 후보 중 가장 오래된 것).
 """
 import json
 import re
@@ -403,17 +406,57 @@ def _finish(sess, event_id: str, result: str, order_pk: Optional[int] = None, sa
 MATCHABLE = (V8OrderStatus.PENDING, V8OrderStatus.CANCELED, V8OrderStatus.EXPIRED)
 
 
-def _match_order(sess, body: dict, account: str, sku: str, event_ts: datetime) -> Optional[V8Order]:
-    """알림을 주문에 붙인다. 플레이어가 창을 닫아 취소했거나 조회로 만료가 찍혔어도, 서명 시각 창 안에 온 결제는 같은 주문에
-    붙인다(돈은 이미 나갔다). PENDING 먼저, 그다음 오래된 것."""
-    ref = body.get("ref") or body.get("clientRef")
-    if ref:  # 참조값 PR(g2-sync·vibe) 이후 — 주문 id 로 정확히
-        try:
-            o = sess.scalar(select(V8Order).where(V8Order.uuid == UUID(str(ref))))
-        except ValueError:
-            o = None
-        if o and o.v8_account == account and o.sku == sku and o.status in MATCHABLE:
-            return o
+def _client_reference(body: dict) -> Optional[str]:
+    """본문의 `clientReference`(g2-sync 가 구매 요청의 값을 그대로 싣는다 — 1~128자 [A-Za-z0-9:_-]). 없거나 문자열이 아니면 None."""
+    ref = body.get("clientReference")
+    return ref if isinstance(ref, str) and ref else None
+
+
+def _purchase_id(body: dict) -> Optional[str]:
+    """본문의 `purchaseId`(V8 판매 id = VxShopPurchase id). 양의 정수(또는 숫자 문자열)만, 아니면 None(예전 알림)."""
+    pid = body.get("purchaseId")
+    if isinstance(pid, bool):
+        return None
+    if isinstance(pid, int) and pid > 0:
+        return str(pid)
+    if isinstance(pid, str) and pid.isdigit() and int(pid) > 0:
+        return str(int(pid))
+    return None
+
+
+def _in_match_window(order: V8Order, event_ts: datetime) -> bool:
+    created = _aware(order.created_at)
+    window = timedelta(seconds=config.v8_order_match_seconds)
+    return event_ts - window <= created <= event_ts + timedelta(seconds=60)
+
+
+def _reference_order(sess, ref: Optional[str], verse_id: str, account: str, sku: str,
+                     event_ts: datetime) -> tuple[Optional[V8Order], Optional[str]]:
+    """참조값으로 주문을 찾는다 → (주문, 문제).
+    - 참조값 없음·UUID 아님·주문 없음 → (None, None): 예전 (계정, 상품, 시간) 대조로.
+    - 주문은 있는데 계정·상품·verse 가 알림과 다름 → (None, "reference_mismatch"): 지급하지 않는다(운영 확인).
+    - 같은 계정·상품이지만 붙일 수 없는 상태(이미 다른 판매로 지급·환불 등)이거나 대조 시간 밖 → (None, None): 예전 대조로
+      (거기서도 없으면 주문 없는 결제 → 환불 — 참조값 이전과 같은 결과)."""
+    if not ref:
+        return None, None
+    try:
+        o = sess.scalar(select(V8Order).where(V8Order.uuid == UUID(ref)))
+    except ValueError:
+        o = None
+    if o is None:
+        logger.warning(f"[V8_WEBHOOK] clientReference has no order, falling back :: ref={ref}")
+        return None, None
+    if o.v8_account != account or o.sku != sku or o.verse_id.lower() != verse_id.lower():
+        return None, "reference_mismatch"
+    if o.status not in MATCHABLE or not _in_match_window(o, event_ts):
+        logger.warning(f"[V8_WEBHOOK] clientReference order not matchable ({o.status.name}), falling back :: ref={ref}")
+        return None, None
+    return o, None
+
+
+def _match_order(sess, account: str, sku: str, event_ts: datetime) -> Optional[V8Order]:
+    """참조값 없이 알림을 주문에 붙인다(예전 방식). 플레이어가 창을 닫아 취소했거나 조회로 만료가 찍혔어도, 서명 시각 창 안에 온
+    결제는 같은 주문에 붙인다(돈은 이미 나갔다). PENDING 먼저, 그다음 오래된 것."""
     window = timedelta(seconds=config.v8_order_match_seconds)
     return sess.scalar(
         select(V8Order)
@@ -535,9 +578,24 @@ def process_event(sess, body: dict) -> JSONResponse:
         result = _refund(sess, verse_id, event.sale_id, event_id, None, "no matching order", sales)
         return _finish(sess, event_id, f"no_order_{result}", saleId=event.sale_id)
     else:
-        order = _match_order(sess, body, account, sku, event_ts)
+        ref = _client_reference(body)
+        purchase_id = _purchase_id(body)
+        order, problem = _reference_order(sess, ref, verse_id, account, sku, event_ts)
+        if problem:
+            # 참조 주문이 이 결제(계정·상품·verse)의 것이 아니다 — 게임 버그거나 남의 주문 id. 지급도 환불도 하지 않고 운영 확인.
+            # 참조 주문은 건드리지 않는다(그 주인의 결제가 따로 올 수 있다). 판매는 이벤트에 남겨 다른 주문·orphan 환불이 쓰지 않게.
+            hold = purchase_id if purchase_id and not _used_sale_ids(sess, verse_id, [purchase_id]) else None
+            logger.error(f"[V8_NEEDS_REVIEW] event={event_id} sale={purchase_id} :: {problem} ref={ref} "
+                         f"account={account} sku={sku}")
+            return _finish(sess, event_id, "needs_review", sale_id=hold, reason=problem, clientReference=ref,
+                           **({"saleId": purchase_id} if purchase_id else {}))
+        if order is None:
+            order = _match_order(sess, account, sku, event_ts)
         not_before = _aware(order.created_at) if order is not None else event_ts - match_window
         pool = [x for x in sales if sale_wallet(x) == account and sale_product(x) == sku]
+        if purchase_id:
+            # 판매 재확인: 알림이 가리키는 판매만(같은 계정·상품의 다른 판매를 이 알림이 가져가지 않게)
+            pool = [x for x in pool if str(x.get("id")) == purchase_id]
         used = _used_sale_ids(sess, verse_id, [str(x.get("id")) for x in pool])
         cands = find_candidate_sales(pool, account=account, sku=sku, stage=stage, not_before=not_before, used_sale_ids=used)
         if not cands:
@@ -754,6 +812,7 @@ def v8_health(stale_minutes: int = 15, limit: int = 50, sess=Depends(session)):
     """경보용 조회(정기 작업이 부른다). 0 이 아니면 운영 확인:
     - 오래된 PAID(지급 중 멈춤)·REFUND_REQUESTED·FAILED(환불 대기) 주문, REFUND_FAILED, NEEDS_REVIEW 주문
     - 주문 없는 결제의 환불 실패 이벤트
+    - 참조값(clientReference)이 다른 계정·상품의 주문을 가리켜 보류한 결제 이벤트(needsReviewEvents — 재처리도 손대지 않는다)
     - 처리 안 된(processed_at NULL) 오래된 이벤트 — g2-sync 재시도(약 7.5분)가 끝났는데 남은 것
     """
     cutoff = _stale(stale_minutes)
@@ -771,14 +830,19 @@ def v8_health(stale_minutes: int = 15, limit: int = 50, sess=Depends(session)):
     needs_review = orders((V8OrderStatus.NEEDS_REVIEW,), old_only=False)
     ev_fail = [{"eventId": e.event_id, "saleId": e.sale_id, "result": e.result}
                for e in sess.scalars(_orderless_refund_failed(sess).limit(limit)).all()]
+    # 참조값이 다른 계정·상품의 주문을 가리킨 결제 — 지급도 환불도 안 했다(사람 확인)
+    ev_review = [{"eventId": e.event_id, "saleId": e.sale_id, "clientReference": (e.payload or {}).get("clientReference"),
+                  "account": (e.payload or {}).get("account"), "productId": (e.payload or {}).get("productId")}
+                 for e in sess.scalars(select(V8Event).where(V8Event.order_id.is_(None), V8Event.result == "needs_review")
+                                       .order_by(V8Event.created_at).limit(limit)).all()]
     events = sess.scalars(
         select(V8Event).where(V8Event.processed_at.is_(None), V8Event.created_at < cutoff).order_by(V8Event.created_at).limit(limit)
     ).all()
     ev = [{"eventId": e.event_id, "saleId": e.sale_id, "createdAt": e.created_at.isoformat() if e.created_at else None} for e in events]
     return {
-        "ok": not (stuck or refund_failed or needs_review or ev_fail or ev),
+        "ok": not (stuck or refund_failed or needs_review or ev_fail or ev_review or ev),
         "stuckOrders": stuck, "refundFailed": refund_failed, "refundFailedEvents": ev_fail,
-        "needsReview": needs_review, "unprocessedEvents": ev,
+        "needsReview": needs_review, "needsReviewEvents": ev_review, "unprocessedEvents": ev,
     }
 
 

@@ -4,7 +4,8 @@ V8 사양 근거(읽기만, g2-sync a5fcaa5b):
   - 게임 토큰: `auth.service.ts` `createSignedToken` — `{msg, signature}`, msg = base64url(JSON {verse, account, sub, follow, exp}),
     signature = 서명 키의 EIP-191 `signMessage(msg)`. 게임 URL `?auth=` 에는 base64(JSON {msg, signature}).
   - 외부 전달: `externalTrigger.service.ts` — 2xx 아니면 30초×2ⁿ 재시도, `maxRetry` 기본 5(약 7.5분 안에 끝남 — 그 뒤는 EXHAUSTED,
-    운영 복구는 IAP `POST /api/admin/v8/reprocess` 또는 g2-sync 운영자 재전송). 본문 {eventId, eventType, verseId, account(체크섬), productId, quantity, stage, timestamp},
+    운영 복구는 IAP `POST /api/admin/v8/reprocess` 또는 g2-sync 운영자 재전송). 본문 {eventId, eventType, verseId, account(체크섬), productId, quantity, stage, timestamp,
+    purchaseId(V8 판매 id), clientReference(게임이 구매 요청에 넘긴 값, 없으면 null)} — 뒤 두 개는 g2-sync 참조값 PR 부터(그 전 알림엔 없다),
     머리글 X-V8-Event-Id·X-V8-Timestamp·X-V8-Signature = hex(HMAC-SHA256(secret, f"{ts}.{rawBody}")).
   - 판매 조회 `GET /v1/vx-shop-items/sales?verseId&page&limit`(verse 소유자 토큰), 환불 `POST /v1/vx-shop-items/sales/{saleId}/refund`
     (rb `apps/admin/src/client/vxshop.client.ts` 와 같은 호출).

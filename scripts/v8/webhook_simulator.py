@@ -2,7 +2,8 @@
 """g2-sync 외부 전달(EXTERNAL_ONLY) 흉내 — 결제(가짜 V8 판매 추가) 뒤 서명한 알림을 IAP 로 보내고 재시도한다.
 
 g2-sync `externalTrigger.service.ts` 와 같은 것:
-  본문 {eventId, eventType:"vx_shop.purchase", verseId, account(체크섬), productId, quantity, stage, timestamp}
+  본문 {eventId, eventType:"vx_shop.purchase", verseId, account(체크섬), productId, quantity, stage, timestamp,
+        purchaseId, clientReference} — 뒤 두 개는 g2-sync 참조값 PR 부터(--legacy 면 빼고 보낸다)
   머리글 X-V8-Event-Id, X-V8-Timestamp, X-V8-Signature = hex(HMAC-SHA256(secret, f"{ts}.{rawBody}"))
   2xx 가 아니면 재시도(운영 30초×2ⁿ, maxRetry 기본 5 → 약 7.5분 — 여기선 --base 초로 줄임), maxRetry 넘으면 EXHAUSTED.
   재시도마다 같은 eventId, 서명은 새 시각으로.
@@ -50,6 +51,9 @@ def main():
     ap.add_argument("--fake-v8", default="", help="가짜 V8 서버 주소 — 주면 먼저 판매를 만든다(결제)")
     ap.add_argument("--no-purchase", action="store_true")
     ap.add_argument("--event-id", default="")
+    ap.add_argument("--client-reference", default="", help="게임이 결제 창에 넘긴 참조값(우리 주문 id). 없으면 null")
+    ap.add_argument("--purchase-id", default="", help="V8 판매 id. 없으면 --fake-v8 결제로 만든 판매 id")
+    ap.add_argument("--legacy", action="store_true", help="참조값 PR 이전 본문(purchaseId·clientReference 키 없음)")
     ap.add_argument("--max-retry", type=int, default=5)
     ap.add_argument("--base", type=float, default=1.0, help="재시도 첫 간격(초). 운영은 30")
     a = ap.parse_args()
@@ -58,15 +62,21 @@ def main():
     if not secret:
         sys.exit(f"{a.secret_env} 가 비어 있다")
 
+    sale_id = a.purchase_id
     if a.fake_v8 and not a.no_purchase:
         b = json.dumps({"verseId": a.verse, "account": a.account, "productId": a.product,
                         "unitPrice": a.price, "stage": a.stage}).encode()
         code, text = post(a.fake_v8.rstrip("/") + "/__fake/purchase", b, {"Content-Type": "application/json"})
         print(f"[sim] 결제(가짜 V8 판매) → {code} {text}", flush=True)
+        if not sale_id and 200 <= code < 300:
+            sale_id = str(json.loads(text).get("saleId") or "")
 
     event_id = a.event_id or str(uuid.uuid4())
     payload = {"eventId": event_id, "eventType": "vx_shop.purchase", "verseId": a.verse, "account": a.account,
                "productId": a.product, "quantity": a.quantity, "stage": a.stage, "timestamp": int(time.time())}
+    if not a.legacy:
+        payload["purchaseId"] = int(sale_id) if sale_id.isdigit() else None
+        payload["clientReference"] = a.client_reference or None
     raw = json.dumps(payload).encode()
     for attempt in range(a.max_retry + 1):
         ts = str(int(time.time()))
