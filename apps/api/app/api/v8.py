@@ -32,7 +32,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from shared._graphql import GQL
 from shared.enums import PackageName, PlanetID, ProductType, ReceiptStatus, Store, V8OrderStatus
-from shared.models.product import Price, Product
+from shared.models.product import Price, Product, is_season_pass_product
 from shared.models.receipt import Receipt
 from shared.models.user import AvatarLevel
 from shared.models.v8 import V8Event, V8Order
@@ -261,17 +261,23 @@ def create_intent(
         o.status = V8OrderStatus.CANCELED
         o.msg = "superseded by a new order"
 
-    # 구매 한도: 영수증(구매 이력) + 결제 중인 주문(PAID)
+    # 구매 한도: 영수증(구매 이력) + 결제 중인 주문(PAID). 기준은 지급(purchase._request_product)·기존 스토어와 같다 —
+    #   시즌패스는 account_limit 만 아바타 기준(use_avatar=True, 하루·주간은 안 봄), 그 밖은 하루·주간·누적 모두 에이전트 기준.
+    by_avatar = is_season_pass_product(product)
+    owner = (V8Order.avatar_addr == avatar) if by_avatar else (V8Order.agent_addr == agent)
     in_flight = sess.scalar(
         select(func.count(V8Order.id)).where(
-            V8Order.agent_addr == agent, V8Order.product_id == product.id, V8Order.planet_id == planet,
+            owner, V8Order.product_id == product.id, V8Order.planet_id == planet,
             V8Order.status == V8OrderStatus.PAID,
         )
     ) or 0
-    for kind, limit in (("daily", product.daily_limit), ("weekly", product.weekly_limit), ("account", product.account_limit)):
+    limits = (("account", product.account_limit),) if by_avatar else (
+        ("daily", product.daily_limit), ("weekly", product.weekly_limit), ("account", product.account_limit))
+    for kind, limit in limits:
         if not limit:
             continue
-        used = get_purchase_count(sess, product.id, planet_id=PlanetID(planet.encode()), agent_addr=agent,
+        used = get_purchase_count(sess, product.id, planet_id=PlanetID(planet.encode()),
+                                  agent_addr=None if by_avatar else agent, avatar_addr=avatar if by_avatar else None,
                                   daily_limit=kind == "daily", weekly_limit=kind == "weekly")
         if used + in_flight >= limit:
             sess.commit()  # 대체 취소한 주문은 남긴다

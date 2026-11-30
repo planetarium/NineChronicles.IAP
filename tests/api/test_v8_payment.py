@@ -411,6 +411,34 @@ class TestIntent:
         r = intent(client, p)
         assert r.status_code == 400 and r.json()["detail"]["code"] == "LIMIT"
 
+    def test_pass_limit_at_intent_is_per_avatar(self, client, db_session):
+        """시즌패스는 지급(use_avatar=True)과 같이 아바타 기준 — 같은 계정 다른 아바타는 허용, 같은 아바타는 거절."""
+        p = make_product(db_session, sku="g_pkg_couragepass_v8t", account_limit=1)
+        db_session.add(Receipt(store=Store.GOOGLE, package_name="x", data={}, agent_addr=AGENT, avatar_addr=AVATAR,
+                               order_id="GPA.pass1", purchased_at=datetime.now(timezone.utc), product_id=p.id,
+                               planet_id=PLANET.encode(), status=ReceiptStatus.VALID))
+        db_session.commit()
+        r = intent(client, p)
+        assert r.status_code == 400 and r.json()["detail"]["code"] == "LIMIT", r.text
+        other_avatar = "0x" + "4" * 40
+        r = intent(client, p, avatarAddress=other_avatar)
+        assert r.status_code == 200, r.text
+        # 그 아바타 주문이 결제 중(PAID)이면 같은 아바타 두 번째는 거절
+        order = db_session.scalar(select(V8Order).where(V8Order.avatar_addr == other_avatar))
+        order.status = V8OrderStatus.PAID
+        db_session.commit()
+        r = intent(client, p, avatarAddress=other_avatar)
+        assert r.status_code == 400 and r.json()["detail"]["code"] == "LIMIT", r.text
+
+    def test_non_pass_limit_at_intent_stays_per_agent(self, client, db_session):
+        p = make_product(db_session, sku="g_pkg_v8acct", account_limit=1)
+        db_session.add(Receipt(store=Store.GOOGLE, package_name="x", data={}, agent_addr=AGENT, avatar_addr=AVATAR,
+                               order_id="GPA.acct1", purchased_at=datetime.now(timezone.utc), product_id=p.id,
+                               planet_id=PLANET.encode(), status=ReceiptStatus.VALID))
+        db_session.commit()
+        r = intent(client, p, avatarAddress="0x" + "4" * 40)  # 다른 아바타여도 같은 계정이면 거절
+        assert r.status_code == 400 and r.json()["detail"]["code"] == "LIMIT", r.text
+
     def test_free_product_delivered_at_intent(self, client, db_session):
         p = make_product(db_session, sku="g_pkg_v8free", usd=None, vx=None, ptype=ProductType.FREE, mileage=0, daily_limit=1)
         r = intent(client, p)
