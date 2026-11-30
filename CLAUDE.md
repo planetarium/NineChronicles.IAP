@@ -74,7 +74,8 @@ Nine Chronicles 인앱결제(IAP) 백엔드. 스토어 영수증을 검증하고
 
 ### V8 VX 결제 ([v8.py](apps/api/app/api/v8.py)) — Verse8 플랫폼 안 9c 웹 게임
 - `POST /api/v8/intent` — 결제 전 주문(`v8_order`). 인증 `X-V8-Auth`(g2-sync 게임 토큰, 서명자 `API_V8_GAME_TOKEN_SIGNER`), 상품·기간·요구 레벨·한도·같은 (V8 계정, 상품) 대기 주문 1개(5분). 무료·마일리지 상품은 여기서 바로 지급(store=V8)
-- `POST /api/v8/webhook` — g2-sync 외부 전달(EXTERNAL_ONLY). HMAC `hex(HMAC-SHA256(secret, "<ts>.<rawBody>"))` ±300초, `eventId` 멱등(`v8_event`), 주문 대조((계정, 상품, 시간) — 본문에 아바타·purchaseId 없음) → V8 판매 재조회(`/v1/vx-shop-items/sales`) → `request_product(store=V8/V8_TEST)` → 거절이면 V8 환불 API. 처리 끝·영구 실패 200, 일시 오류 503(V8 재시도)
+- `POST /api/v8/webhook` — g2-sync 외부 전달(EXTERNAL_ONLY). HMAC `hex(HMAC-SHA256(secret, "<ts>.<rawBody>"))` ±300초, `eventId` 멱등(`v8_event`), V8 판매 조회는 잠금 밖 1회, (계정, 상품) 잠금, 주문 대조((계정, 상품·스테이지, 시간) — 본문에 아바타·purchaseId 없음, 재시도는 event_id 로 PAID 주문 이어 감) → 내부 `_request_product(store=V8/V8_TEST, V8Delivery)` → 거절이면 커밋 뒤 V8 환불 API. 처리 끝·영구 실패 200, 일시 오류 503(V8 재시도)
+- ⚠️ 공개 `/api/purchase/request`·`/retry` 는 store=V8·V8_TEST 를 거부한다(웹훅 전용). 영수증 `order_id`(v8:<verse>:<saleId>)는 두 라벨 합쳐 유일, 판매 id 는 주문·이벤트(환불 포함)에 유일하게 남는다
 - `GET /api/v8/orders/{id}` · `POST /api/v8/orders/{id}/cancel` — 같은 토큰 계정만
 - 가격: `Price(store=V8, currency='VX')` = round(USD×100) — `POST /api/admin/prices/v8/sync?dry_run=` 로 맞춘다(가격 CSV 임포트에 store=V8 행도 가능). WEB(스트라이프) 금액 대조·지출 금액 합산은 VX 행을 뺀다
 - 설정: `API_V8_PAYMENT_ENABLED`(긴급 차단, 기본 false)·`API_V8_VERSES`·`API_V8_WEBHOOK_SECRET`·`API_V8_API_BASE`·`API_V8_OWNER_TOKEN`·`API_V8_ALLOWED_STAGES`(메인넷 PROD, 인터널 PROD·PREVIEW)·`API_V8_CORS_ORIGINS`

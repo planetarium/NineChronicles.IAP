@@ -6,7 +6,8 @@
 
 V8 외부 전달 본문에는 9c 아바타·purchaseId·참조값이 없다(g2-sync `externalTrigger.service.ts`) — 그래서
 주문을 (V8 계정, 상품, 시간)으로 대조하고, 판매 id 는 V8 판매 조회에서 찾는다. 같은 판매가 두 번 쓰이지 않게
-`sale_id` 는 유일이고, 영수증 쪽 `(store, order_id)` 도 V8 store 에 한해 유일 색인이 있다.
+`sale_id` 는 유일이고(주문·이벤트 둘 다), 영수증 쪽 `order_id`(= v8:<verse>:<saleId>)도 V8·V8_TEST 를 **합쳐** 유일하다
+(store 라벨만 바꿔 같은 판매로 두 번 받는 것을 DB 가 막는다).
 """
 import uuid
 
@@ -48,5 +49,7 @@ class V8Event(AutoIdMixin, TimeStampMixin, Base):
     verse_id = Column(Text, nullable=False)
     payload = Column(JSONB, nullable=False)
     order_id = Column(Integer, ForeignKey("v8_order.id"), nullable=True)
+    sale_id = Column(Text, nullable=True, unique=True,
+                     doc="이 이벤트로 처리(지급·환불)한 V8 판매 id — 주문 없는 결제의 환불도 남겨 같은 판매를 다시 쓰지 않는다")
     result = Column(Text, nullable=True, doc="처리 결과(delivered / refunded / no_order …). NULL = 처리 전·일시 실패")
     processed_at = Column(DateTime(timezone=True), nullable=True)

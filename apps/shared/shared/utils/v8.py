@@ -103,7 +103,11 @@ def sign_webhook(secret: str, ts: int | str, raw_body: bytes) -> str:
 def verify_webhook_signature(secret: str, ts: str, signature: str, raw_body: bytes) -> bool:
     if not secret or not ts or not signature:
         return False
-    return hmac.compare_digest(sign_webhook(secret, ts, raw_body), signature.strip().lower())
+    try:
+        # 비ASCII 머리글은 compare_digest 가 TypeError — 서명 불일치(401)로 본다
+        return hmac.compare_digest(sign_webhook(secret, ts, raw_body).encode("ascii"), signature.strip().lower().encode("ascii"))
+    except (UnicodeEncodeError, TypeError):
+        return False
 
 
 # ---------------------------------------------------------------- 판매 조회·환불
@@ -119,7 +123,9 @@ class HttpV8SalesClient:
     """V8 meme-api(verse 소유자 토큰). 시험·로컬은 `api_base` 를 가짜 서버로 바꾼다(scripts/v8_fake_server.py)."""
 
     PAGE_LIMIT = 50
-    MAX_PAGES = 20  # 최근 1,000건 — 결제 직후 대조라 그 이상 거슬러 갈 일이 없다
+    # 최근 200건 — 결제 알림은 결제 직후(재시도도 최대 1시간 안)에 오므로 그 이상 거슬러 갈 일이 없다.
+    #   이 호출은 DB 잠금·트랜잭션 밖에서 한 번만 한다(app/api/v8.py) — 느린 V8 응답이 커넥션을 붙잡지 않게.
+    MAX_PAGES = 4
 
     def __init__(self, api_base: str, token: Optional[str], timeout: float = 5.0):
         self.api_base = api_base.rstrip("/")
@@ -188,23 +194,32 @@ def sale_is_completed(sale: dict) -> bool:
     return str(sale.get("status") or "").lower() == "completed" and not sale.get("refundedAt")
 
 
+def sale_stage(sale: dict) -> Optional[str]:
+    st = sale.get("stage")
+    return str(st).upper() if st else None
+
+
 def find_candidate_sales(
     sales: list[dict],
     *,
     account: str,
     sku: str,
+    stage: str,
     not_before: datetime,
     used_sale_ids: set[str],
     skew_seconds: int = 60,
 ) -> list[dict]:
-    """주문(또는 알림)에 붙일 수 있는 판매 — 구매자 지갑·상품이 같고, 완료·미환불, 주문 시각(−오차) 이후, 아직 안 쓴 판매.
-    오래된 것부터(한 계정이 같은 상품을 연달아 사도 순서대로 붙는다)."""
+    """주문(또는 알림)에 붙일 수 있는 판매 — 구매자 지갑·상품·스테이지(알림과 같은 것, 판매에 스테이지가 없으면 제외)가 같고,
+    완료·미환불, 주문 시각(−오차) 이후, 아직 안 쓴(지급·환불에 쓰지 않은) 판매. 오래된 것부터."""
     acc = account.lower()
+    want_stage = (stage or "").upper()
     out = []
     for s in sales:
         if str(s.get("id")) in used_sale_ids:
             continue
         if sale_wallet(s) != acc or sale_product(s) != sku:
+            continue
+        if not want_stage or sale_stage(s) != want_stage:
             continue
         if not sale_is_completed(s):
             continue
@@ -243,7 +258,9 @@ def validate_v8_sale(
         return False, f"Invalid unitPrice: {unit}"
     if unit_i != int(expected_amount_vx):
         return False, f"Amount mismatch: expected {expected_amount_vx} VX, got {unit_i} VX"
-    stage = str(sale.get("stage") or "PROD").upper()
+    stage = sale_stage(sale)
+    if stage is None:
+        return False, "Sale has no stage"
     if stage not in {s.upper() for s in allowed_stages}:
         return False, f"Stage {stage} not allowed"
     return True, ""

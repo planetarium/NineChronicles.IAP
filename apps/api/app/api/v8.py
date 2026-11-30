@@ -16,6 +16,7 @@ V8 알림 본문에는 9c 아바타·purchaseId·참조값이 없다 → 결제 
 보통 후보가 하나다. 본문에 `ref`(주문 id)가 오면(g2-sync·vibe PR 제안) 그것을 우선한다.
 """
 import json
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Optional
@@ -48,6 +49,7 @@ router = APIRouter(prefix="/v8", tags=["V8"])
 logger = structlog.get_logger(__name__)
 
 EVENT_TYPE = "vx_shop.purchase"
+ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 ACTIVE_ORDER = (V8OrderStatus.PENDING, V8OrderStatus.PAID)
 
 
@@ -185,6 +187,8 @@ def create_intent(
         avatar = format_addr(body.avatarAddress).lower()
     except Exception:  # noqa: BLE001
         raise _error(400, "BAD_ADDRESS", "invalid address")
+    if not ADDR_RE.match(agent) or not ADDR_RE.match(avatar):
+        raise _error(400, "BAD_ADDRESS", "address must be 0x + 40 hex")
 
     product = sess.scalar(
         select(Product)
@@ -313,7 +317,9 @@ async def v8_webhook(request: Request, sess=Depends(session)):
 
 
 def _used_sale_ids(sess, verse_id: str) -> set[str]:
+    """지급에 쓴(주문·영수증) 판매 + 주문 없는 결제로 환불한(이벤트) 판매 — 다시 붙이지 않는다."""
     used = {s for (s,) in sess.execute(select(V8Order.sale_id).where(V8Order.sale_id.isnot(None))).all()}
+    used |= {s for (s,) in sess.execute(select(V8Event.sale_id).where(V8Event.sale_id.isnot(None))).all()}
     prefix = f"v8:{verse_id}:"
     for (oid,) in sess.execute(
         select(Receipt.order_id).where(Receipt.store.in_((Store.V8, Store.V8_TEST)), Receipt.order_id.like(f"{prefix}%"))
@@ -322,52 +328,65 @@ def _used_sale_ids(sess, verse_id: str) -> set[str]:
     return used
 
 
-def _refund(sess, verse_id: str, sale_id: str, order: Optional[V8Order], reason: str) -> str:
+def _refund_outside_tx(sess, verse_id: str, sale_id: str, event_id: str, order_pk: Optional[int], reason: str) -> str:
+    """V8 환불 — 먼저 '환불 대기' 상태를 커밋해 잠금을 풀고, 외부 호출은 트랜잭션 밖에서 한 다음 결과를 다시 기록한다.
+    같은 주문이 이미 환불 상태면 다시 부르지 않는다(중복 환불 방지)."""
+    order = sess.get(V8Order, order_pk) if order_pk else None
+    if order is not None and order.status in (V8OrderStatus.REFUNDED, V8OrderStatus.REFUND_FAILED):
+        return "refunded" if order.status == V8OrderStatus.REFUNDED else "refund_failed"
+    if order is not None:
+        order.status = V8OrderStatus.FAILED
+        order.msg = f"{reason} / refund pending"
+    sess.commit()
     ok, msg = get_v8_sales_client().refund_sale(verse_id, sale_id)
+    order = sess.get(V8Order, order_pk) if order_pk else None
     if order is not None:
         order.status = V8OrderStatus.REFUNDED if ok else V8OrderStatus.REFUND_FAILED
         order.msg = f"{reason} / refund {'ok' if ok else 'failed: ' + msg}"
     if ok:
-        logger.warning(f"[V8_REFUNDED] verse={verse_id} sale={sale_id} :: {reason}")
+        logger.warning(f"[V8_REFUNDED] verse={verse_id} sale={sale_id} event={event_id} :: {reason}")
         return "refunded"
-    logger.error(f"[V8_REFUND_FAILED] verse={verse_id} sale={sale_id} :: {reason} :: {msg}")
+    logger.error(f"[V8_REFUND_FAILED] verse={verse_id} sale={sale_id} event={event_id} :: {reason} :: {msg}")
     return "refund_failed"
 
 
-def _finish(sess, event: V8Event, result: str, order: Optional[V8Order] = None, status: int = 200, **extra):
+def _finish(sess, event_id: str, result: str, order_pk: Optional[int] = None, sale_id: Optional[str] = None, status: int = 200, **extra):
+    event = sess.scalar(select(V8Event).where(V8Event.event_id == event_id))
     event.result = result
     event.processed_at = _now()
-    if order is not None:
-        event.order_id = order.id
+    if order_pk is not None:
+        event.order_id = order_pk
+    if sale_id is not None and event.sale_id is None:
+        event.sale_id = sale_id
     sess.commit()
     return JSONResponse(status_code=status, content={"result": result, **extra})
 
 
+MATCHABLE = (V8OrderStatus.PENDING, V8OrderStatus.CANCELED, V8OrderStatus.EXPIRED)
+
+
 def _match_order(sess, body: dict, account: str, sku: str, event_ts: datetime) -> Optional[V8Order]:
+    """알림을 주문에 붙인다. 플레이어가 창을 닫아 취소했거나 조회로 만료가 찍혔어도, 서명 시각 창 안에 온 결제는 같은 주문에
+    붙인다(돈은 이미 나갔다). PENDING 먼저, 그다음 오래된 것."""
     ref = body.get("ref") or body.get("clientRef")
     if ref:  # 참조값 PR(g2-sync·vibe) 이후 — 주문 id 로 정확히
         try:
             o = sess.scalar(select(V8Order).where(V8Order.uuid == UUID(str(ref))))
         except ValueError:
             o = None
-        if o and o.v8_account == account and o.sku == sku and o.status in (V8OrderStatus.PENDING, V8OrderStatus.CANCELED):
+        if o and o.v8_account == account and o.sku == sku and o.status in MATCHABLE:
             return o
     window = timedelta(seconds=config.v8_order_match_seconds)
-    # 플레이어가 창을 닫아 취소했어도 그 뒤 결제가 오면(창을 다시 연 경우) 같은 주문에 붙인다 — 돈은 이미 나갔다
     return sess.scalar(
         select(V8Order)
         .where(
             V8Order.v8_account == account,
             V8Order.sku == sku,
-            V8Order.status.in_((V8OrderStatus.PENDING, V8OrderStatus.CANCELED)),
+            V8Order.status.in_(MATCHABLE),
             V8Order.created_at >= event_ts - window,
             V8Order.created_at <= event_ts + timedelta(seconds=60),
         )
-        .order_by(
-            # PENDING 먼저, 그다음 오래된 것
-            (V8Order.status != V8OrderStatus.PENDING).asc(),
-            V8Order.created_at.asc(),
-        )
+        .order_by((V8Order.status != V8OrderStatus.PENDING).asc(), V8Order.created_at.asc())
         .limit(1)
     )
 
@@ -402,14 +421,27 @@ def handle_webhook(raw: bytes, headers: dict, sess) -> JSONResponse:
         return JSONResponse(status_code=400, content={"result": "verse_not_allowed"})
     account = str(body.get("account") or "").lower()
     sku = str(body.get("productId") or "")
-    stage = str(body.get("stage") or "PROD").upper()
+    stage = str(body.get("stage") or "").upper()
+    if not ADDR_RE.match(account) or not sku or not stage:
+        return JSONResponse(status_code=400, content={"result": "bad_body"})
     try:
         event_ts = datetime.fromtimestamp(int(body.get("timestamp")), tz=timezone.utc)
     except (TypeError, ValueError):
         event_ts = _now()
+    stage_ok = stage in {x.upper() for x in config.v8_allowed_stages}
 
-    # eventId 멱등 — 같은 이벤트가 재시도로 여러 번 온다
+    # ① 판매 조회 — 잠금·트랜잭션을 쥐기 전에 한 번만(느린 V8 응답이 DB 커넥션·잠금을 붙잡지 않게). 이 결과를 끝까지 재사용한다.
+    sales: list = []
+    if stage_ok:
+        try:
+            sales = get_v8_sales_client().list_sales(verse_id)
+        except Exception as e:  # noqa: BLE001 — 일시 오류: V8 이 재시도
+            logger.error(f"[V8_WEBHOOK] sales lookup failed :: {e}")
+            return JSONResponse(status_code=503, content={"result": "sales_lookup_failed"})
+
+    # ② 같은 (계정, 상품) 알림은 직렬화 → 같은 이벤트는 한 번만
     sess.execute(text("SET LOCAL lock_timeout = '10s'"))
+    sess.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"v8acct:{account}:{sku}"})
     sess.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"v8evt:{event_id}"})
     event = sess.scalar(select(V8Event).where(V8Event.event_id == event_id))
     if event and event.processed_at:
@@ -418,39 +450,49 @@ def handle_webhook(raw: bytes, headers: dict, sess) -> JSONResponse:
         event = V8Event(event_id=event_id, verse_id=verse_id, payload=body)
         sess.add(event)
         sess.flush()
+    if not stage_ok:
+        return _finish(sess, event_id, "stage_ignored")
 
-    if stage not in {s.upper() for s in config.v8_allowed_stages}:
-        return _finish(sess, event, "stage_ignored")
-
-    order = _match_order(sess, body, account, sku, event_ts)
-    try:
-        sales = get_v8_sales_client().list_sales(verse_id)
-    except Exception as e:  # noqa: BLE001 — 일시 오류: 재시도
-        logger.error(f"[V8_WEBHOOK] sales lookup failed :: {e}")
-        sess.commit()
-        return JSONResponse(status_code=503, content={"result": "sales_lookup_failed"})
-    used = _used_sale_ids(sess, verse_id)
-
-    if order is None:
-        # 주문 없는 결제(V8 판매 창 직접 구매, 대조 시간 초과) — 지급 대상 불명 → 환불
-        cands = find_candidate_sales(sales, account=account, sku=sku, not_before=event_ts - timedelta(seconds=config.v8_order_match_seconds), used_sale_ids=used)
+    # ③ 재시도면 이 이벤트로 이미 붙인 주문(PAID)을 그대로 이어 간다(앞 시도가 지급 중 일시 오류로 멈춘 경우)
+    order = sess.scalar(select(V8Order).where(V8Order.event_id == event_id))
+    if order is not None and order.status == V8OrderStatus.DELIVERED:
+        return _finish(sess, event_id, "delivered", order.id, order.sale_id, orderId=str(order.uuid))
+    if order is not None and order.status in (V8OrderStatus.REFUNDED, V8OrderStatus.REFUND_FAILED):
+        return _finish(sess, event_id, f"rejected_{'refunded' if order.status == V8OrderStatus.REFUNDED else 'refund_failed'}", order.id, order.sale_id)
+    if order is not None:
+        sale_id = order.sale_id
+        if not any(str(x.get("id")) == sale_id for x in sales):
+            sess.commit()
+            return JSONResponse(status_code=503, content={"result": "sale_not_visible", "orderId": str(order.uuid)})
+    else:
+        used = _used_sale_ids(sess, verse_id)
+        order = _match_order(sess, body, account, sku, event_ts)
+        if order is None:
+            # 주문 없는 결제(V8 판매 창 직접 구매·대조 시간 초과) — 지급 대상 불명 → 환불. 환불한 판매는 이벤트에 남겨 다시 쓰지 않는다
+            cands = find_candidate_sales(sales, account=account, sku=sku, stage=stage,
+                                         not_before=event_ts - timedelta(seconds=config.v8_order_match_seconds), used_sale_ids=used)
+            if not cands:
+                sess.commit()
+                return JSONResponse(status_code=503, content={"result": "sale_not_visible"})
+            sid = str(cands[0]["id"])
+            event.sale_id = sid
+            result = _refund_outside_tx(sess, verse_id, sid, event_id, None, "no matching order")
+            return _finish(sess, event_id, f"no_order_{result}", sale_id=sid, saleId=sid)
+        cands = find_candidate_sales(sales, account=account, sku=sku, stage=stage,
+                                     not_before=_aware(order.created_at), used_sale_ids=used)
         if not cands:
             sess.commit()
-            return JSONResponse(status_code=503, content={"result": "sale_not_visible"})
-        result = _refund(sess, verse_id, str(cands[-1]["id"]), None, "no matching order")
-        return _finish(sess, event, f"no_order_{result}", saleId=str(cands[-1]["id"]))
+            return JSONResponse(status_code=503, content={"result": "sale_not_visible", "orderId": str(order.uuid)})
+        sale_id = str(cands[0]["id"])
+        order.status = V8OrderStatus.PAID
+        order.sale_id = sale_id
+        order.event_id = event_id
+        event.order_id = order.id
+        event.sale_id = sale_id
+        sess.commit()  # 잠금을 푼다 — 아래 지급은 영수증 단위 잠금을 따로 쥔다
 
-    cands = find_candidate_sales(sales, account=account, sku=sku, not_before=_aware(order.created_at), used_sale_ids=used)
-    if not cands:
-        sess.commit()
-        return JSONResponse(status_code=503, content={"result": "sale_not_visible", "orderId": str(order.uuid)})
-    sale = cands[0]
-    sale_id = str(sale["id"])
-    order.status = V8OrderStatus.PAID
-    order.sale_id = sale_id
-    order.event_id = event_id
-    sess.commit()
-
+    order_pk = order.id
+    order_uuid = str(order.uuid)
     receipt_schema = ReceiptSchema(
         data={
             "Store": "V8Payment",
@@ -460,7 +502,8 @@ def handle_webhook(raw: bytes, headers: dict, sess) -> JSONResponse:
             "verseId": verse_id,
             "v8Account": account,
             "eventId": event_id,
-            "v8OrderId": str(order.uuid),
+            "v8OrderId": order_uuid,
+            "priceVx": order.price_vx,
             "purchaseTime": int(event_ts.timestamp()),
             "stage": stage,
         },
@@ -469,36 +512,37 @@ def handle_webhook(raw: bytes, headers: dict, sess) -> JSONResponse:
         avatarAddress=order.avatar_addr,
         planetId=order.planet_id,
     )
-    from app.api.purchase import request_product  # 순환 임포트 회피
+    from app.api.purchase import V8Delivery, _request_product  # 순환 임포트 회피
 
     order_key = receipt_schema.data["orderId"]
+    delivery = V8Delivery(verse_id=verse_id, sale_id=sale_id, v8_account=account,
+                          expected_amount_vx=int(order.price_vx or 0), sales=sales)
     try:
-        receipt = request_product(receipt_schema, x_iap_packagename=PackageName.NINE_CHRONICLES_V8, sess=sess)
+        receipt = _request_product(receipt_schema, x_iap_packagename=PackageName.NINE_CHRONICLES_V8, sess=sess, v8=delivery)
     except ValueError as e:
         # 지급 거절(한도·기간·레벨·금액/상품 불일치 등) — 영수증은 그 상태로 커밋돼 있다. 결제는 됐으니 VX 를 돌려준다.
         sess.rollback()
-        receipt = sess.scalar(select(Receipt).where(Receipt.store == config.v8_store, Receipt.order_id == order_key))
-        order = sess.get(V8Order, order.id)
-        event = sess.scalar(select(V8Event).where(V8Event.event_id == event_id)) or event
+        receipt = sess.scalar(select(Receipt).where(Receipt.store.in_((Store.V8, Store.V8_TEST)), Receipt.order_id == order_key))
+        order = sess.get(V8Order, order_pk)
         if receipt is not None:
             order.receipt_id = receipt.id
-        result = _refund(sess, verse_id, sale_id, order, f"rejected: {e}")
-        return _finish(sess, event, f"rejected_{result}", order, orderId=str(order.uuid), saleId=sale_id)
-    except Exception as e:  # noqa: BLE001 — 일시 오류(판매 조회·브로커 등): 재시도에 맡긴다
+        result = _refund_outside_tx(sess, verse_id, sale_id, event_id, order_pk, f"rejected: {e}")
+        return _finish(sess, event_id, f"rejected_{result}", order_pk, sale_id, orderId=order_uuid, saleId=sale_id)
+    except Exception as e:  # noqa: BLE001 — 일시 오류(브로커 등): 주문은 PAID·event_id 로 남아 재시도 때 이어 간다
         sess.rollback()
-        order = sess.get(V8Order, order.id)
+        order = sess.get(V8Order, order_pk)
         order.msg = f"delivery error, will retry: {e}"
         sess.commit()
         logger.error(f"[V8_WEBHOOK] delivery error :: {e}")
-        return JSONResponse(status_code=503, content={"result": "delivery_error", "orderId": str(order.uuid)})
+        return JSONResponse(status_code=503, content={"result": "delivery_error", "orderId": order_uuid})
 
-    order = sess.get(V8Order, order.id)
+    order = sess.get(V8Order, order_pk)
     order.receipt_id = receipt.id
     if receipt.status == ReceiptStatus.VALID or receipt.tx_status is not None:
         order.status = V8OrderStatus.DELIVERED
         order.msg = None
-        logger.info(f"[V8_DELIVERED] order={order.uuid} sale={sale_id} receipt={receipt.uuid}")
-        return _finish(sess, event, "delivered", order, orderId=str(order.uuid), receiptUuid=str(receipt.uuid))
-    # 같은 판매의 이전 영수증이 거절 상태로 돌아온 경우(중복 진입) — 지급 없음 → 환불
-    result = _refund(sess, verse_id, sale_id, order, f"receipt status {receipt.status.name}")
-    return _finish(sess, event, f"rejected_{result}", order, orderId=str(order.uuid), saleId=sale_id)
+        logger.info(f"[V8_DELIVERED] order={order_uuid} sale={sale_id} receipt={receipt.uuid}")
+        return _finish(sess, event_id, "delivered", order_pk, sale_id, orderId=order_uuid, receiptUuid=str(receipt.uuid))
+    # 같은 판매의 이전 영수증이 거절 상태(한도 초과 등 — 전부 지급 앞에서 정해짐)로 돌아온 경우 — 지급 없음 → 환불
+    result = _refund_outside_tx(sess, verse_id, sale_id, event_id, order_pk, f"receipt status {receipt.status.name}")
+    return _finish(sess, event_id, f"rejected_{result}", order_pk, sale_id, orderId=order_uuid, saleId=sale_id)

@@ -14,7 +14,7 @@ Create Date: 2026-11-27 18:00:00.000000
 1. `store` PG enum 에 `V8`·`V8_TEST` 라벨 — 원스토어(`a5f3c8d21b7e`)와 같은 `ADD VALUE IF NOT EXISTS`
    (테이블 재작성 없음, PG 10 은 트랜잭션 밖이어야 해서 autocommit_block).
 2. `v8_order`·`v8_event` 테이블(shared/models/v8.py).
-3. `receipt (store, order_id)` 유일 부분 색인 — V8 store 만. 기존 WEB 중복 66건(purchase.py 주석)과 무관한
+3. `receipt (order_id)` 유일 부분 색인 — V8·V8_TEST 를 합쳐서(store 라벨만 바꿔 같은 판매를 두 번 받지 못하게). 기존 WEB 중복 66건(purchase.py 주석)과 무관한
    새 store 라 바로 걸 수 있다. 같은 V8 판매(`v8:<verse>:<saleId>`)가 두 영수증이 되는 것을 DB 가 막는다.
    CONCURRENTLY(잠금 없음). 술어의 새 라벨은 1단계 autocommit_block 에서 이미 커밋돼 있어 쓸 수 있다
    (`store::text` 비교는 IMMUTABLE 이 아니라 부분 색인 술어에 못 쓴다).
@@ -35,8 +35,8 @@ depends_on = None
 
 NEW_LABELS = ("V8", "V8_TEST")
 RECEIPT_INDEX = """
-CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS uq_receipt_v8_store_order
-    ON receipt (store, order_id)
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS uq_receipt_v8_order
+    ON receipt (order_id)
  WHERE store IN ('V8', 'V8_TEST')
 """
 
@@ -96,6 +96,7 @@ def _create_v8_event() -> None:
         sa.Column("verse_id", sa.Text(), nullable=False),
         sa.Column("payload", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
         sa.Column("order_id", sa.Integer(), nullable=True),
+        sa.Column("sale_id", sa.Text(), nullable=True),
         sa.Column("result", sa.Text(), nullable=True),
         sa.Column("processed_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=True),
@@ -103,12 +104,13 @@ def _create_v8_event() -> None:
         sa.ForeignKeyConstraint(["order_id"], ["v8_order.id"]),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("event_id"),
+        sa.UniqueConstraint("sale_id"),
     )
 
 
 def downgrade() -> None:
     with op.get_context().autocommit_block():
-        op.execute("DROP INDEX CONCURRENTLY IF EXISTS uq_receipt_v8_store_order")
+        op.execute("DROP INDEX CONCURRENTLY IF EXISTS uq_receipt_v8_order")
     op.drop_table("v8_event")
     op.drop_index("ix_v8_order_match", table_name="v8_order")
     op.drop_index("ix_v8_order_status", table_name="v8_order")

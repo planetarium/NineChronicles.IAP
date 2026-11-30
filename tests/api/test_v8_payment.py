@@ -16,7 +16,7 @@ import pytest
 from eth_account import Account
 from eth_account.messages import encode_defunct
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from shared.enums import ProductAssetUISize, ProductType, ReceiptStatus, Store, V8OrderStatus
 from shared.models.mileage import Mileage
@@ -191,6 +191,7 @@ class TestUnits:
         assert not verify_webhook_signature("s", "1700000001", sig, body)
         assert not verify_webhook_signature("t", "1700000000", sig, body)
         assert not verify_webhook_signature("", "1700000000", sig, body)
+        assert not verify_webhook_signature("s", "1700000000", "서명", body)  # 비ASCII → 불일치(예외 아님)
 
     def test_candidate_sales_order_and_exclusion(self):
         f = FakeSales()
@@ -200,8 +201,12 @@ class TestUnits:
         f.add("other", 299, created=t0)
         f.add("sku", 299, account="0x" + "3" * 40, created=t0)
         f.add("sku", 299, created=t0 - timedelta(hours=1))  # 주문 전 판매
-        c = find_candidate_sales(f.sales, account=PLAYER.address, sku="sku", not_before=t0, used_sale_ids={b})
+        c = find_candidate_sales(f.sales, account=PLAYER.address, sku="sku", stage="PROD", not_before=t0, used_sale_ids={b})
         assert [str(s["id"]) for s in c] == [a]
+        # 스테이지가 다른 판매·스테이지 없는 판매는 후보가 아니다
+        assert find_candidate_sales(f.sales, account=PLAYER.address, sku="sku", stage="PREVIEW", not_before=t0, used_sale_ids=set()) == []
+        f.sales[0]["stage"] = None
+        assert [str(s["id"]) for s in find_candidate_sales(f.sales, account=PLAYER.address, sku="sku", stage="PROD", not_before=t0, used_sale_ids={b})] == []
 
     def test_validate_sale(self):
         f = FakeSales()
@@ -214,6 +219,7 @@ class TestUnits:
         assert not validate_v8_sale(dict(s, stage="PREVIEW"), account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"])[0]
         assert not validate_v8_sale(dict(s, refundedAt="2026-01-01T00:00:00Z"), account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"])[0]
         assert not validate_v8_sale(dict(s, quantity=2), account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"])[0]
+        assert not validate_v8_sale(dict(s, stage=None), account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"])[0]
 
     def test_vx_price_rule(self):
         assert vx_price_from_usd(2.99) == 299
@@ -475,3 +481,157 @@ class TestSpendAmountIgnoresVxRow:
                                                  amount_threshold=Decimal("100"), planet_id=None, sess=db_session)
         assert r.purchase_count == 1
         assert r.total_amount == Decimal("9.99")
+
+
+
+# ───────────────────────────────────────────── 코드 리뷰(11/30) 재현 → 회귀 시험
+
+
+def _public_v8_body(product_id, sale_id, order_id, store):
+    return {"store": int(store), "agentAddress": AGENT, "avatarAddress": AVATAR, "planetId": PLANET,
+            "data": json.dumps({"Store": "V8Payment", "orderId": order_id, "productId": product_id, "saleId": sale_id,
+                                "verseId": VERSE, "v8Account": PLAYER.address, "purchaseTime": int(time.time())})}
+
+
+class TestReviewRegressions:
+    def test_A_delivery_error_then_retry_delivers_once(self, client, db_session, fake_sales):
+        """🔴2: 주문을 PAID 로 커밋한 뒤 지급 메시지 발행이 일시 실패(503) → 같은 eventId 재시도가 이어서 지급(환불 없음)."""
+        p = make_product(db_session)
+        intent(client, p)
+        sid = fake_sales.add(p.google_sku, 299)
+        client.send_mock.side_effect = RuntimeError("broker down")
+        w, eid = webhook_request(client, sku=p.google_sku)
+        assert w.status_code == 503 and w.json()["result"] == "delivery_error"
+        client.send_mock.side_effect = None
+        w2, _ = webhook_request(client, sku=p.google_sku, event_id=eid)
+        assert w2.status_code == 200 and w2.json()["result"] == "delivered", w2.text
+        assert fake_sales.refunds == []
+        o = db_session.scalar(select(V8Order).where(V8Order.verse_id == VERSE))
+        r = db_session.scalar(select(Receipt).where(Receipt.order_id == f"v8:{VERSE}:{sid}"))
+        assert o.status == V8OrderStatus.DELIVERED and r.status == ReceiptStatus.VALID
+        assert db_session.scalar(select(func.count(Receipt.id)).where(Receipt.order_id == f"v8:{VERSE}:{sid}")) == 1
+        assert client.send_mock.call_count == 2  # 실패 1 + 재발행 1(같은 영수증 uuid)
+        assert client.send_mock.call_args_list[0] == client.send_mock.call_args_list[1]
+
+    def test_B_sales_lookup_failure_then_retry(self, client, db_session, fake_sales):
+        """판매 조회는 웹훅마다 잠금 밖에서 한 번 — 실패하면 DB 를 건드리지 않고 503, 재시도에 지급."""
+        p = make_product(db_session)
+        intent(client, p)
+        fake_sales.add(p.google_sku, 299)
+        orig = fake_sales.list_sales
+        calls = {"n": 0}
+
+        def flaky(v):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("V8 blip")
+            return orig(v)
+
+        fake_sales.list_sales = flaky
+        w, eid = webhook_request(client, sku=p.google_sku)
+        assert w.status_code == 503
+        w2, _ = webhook_request(client, sku=p.google_sku, event_id=eid)
+        assert w2.json()["result"] == "delivered"
+        assert calls["n"] == 2 and client.send_mock.call_count == 1 and fake_sales.refunds == []
+
+    def test_C_public_request_rejects_v8(self, client, db_session, fake_sales):
+        """🔴1: 공개 /purchase/request 는 store=V8·V8_TEST 를 받지 않는다(판매 1건 무제한 지급·가로채기 차단)."""
+        p = make_product(db_session)
+        sid = fake_sales.add(p.google_sku, 299)
+        for i, store in enumerate((Store.V8_TEST, Store.V8, Store.V8_TEST)):
+            r = client.post("/api/purchase/request", json=_public_v8_body(p.id, sid, f"anything-{i}", store),
+                            headers={"X-IAP-PackageName": "com.planetariumlabs.ninechroniclesv8"})
+            assert r.status_code == 400, r.text
+        r = client.post("/api/purchase/retry", json={"store": int(Store.V8_TEST), "data": json.dumps({"Store": "V8Payment", "orderId": f"v8:{VERSE}:{sid}"})},
+                        headers={"X-IAP-PackageName": "com.planetariumlabs.ninechroniclesv8"})
+        assert r.status_code == 400
+        client.send_mock.assert_not_called()
+        assert db_session.scalar(select(func.count(Receipt.id)).where(Receipt.store.in_((Store.V8, Store.V8_TEST)))) == 0
+        intent(client, p)
+        w, _ = webhook_request(client, sku=p.google_sku)
+        assert w.json()["result"] == "delivered"
+
+    def test_D_other_store_label_blocked(self, client, db_session, fake_sales):
+        """🔴1: 지급된 판매를 다른 라벨(V8)로 — 공개 경로 400, 내부 경로도 배포 store 강제, DB 는 두 라벨 합쳐 유일."""
+        from sqlalchemy.exc import IntegrityError
+
+        from app.api.purchase import V8Delivery, _request_product
+        from shared.enums import PackageName
+        from shared.schemas.receipt import ReceiptSchema
+
+        p = make_product(db_session)
+        intent(client, p)
+        sid = fake_sales.add(p.google_sku, 299)
+        assert webhook_request(client, sku=p.google_sku)[0].json()["result"] == "delivered"
+        key = f"v8:{VERSE}:{sid}"
+        r = client.post("/api/purchase/request", json=_public_v8_body(p.id, sid, key, Store.V8),
+                        headers={"X-IAP-PackageName": "com.planetariumlabs.ninechroniclesv8"})
+        assert r.status_code == 400
+        rs = ReceiptSchema(data={"Store": "V8Payment", "orderId": key, "productId": p.id, "purchaseTime": 1},
+                           store=Store.V8, agentAddress=AGENT, avatarAddress=AVATAR, planetId=PLANET)
+        with pytest.raises(ValueError):
+            _request_product(rs, x_iap_packagename=PackageName.NINE_CHRONICLES_V8, sess=db_session,
+                             v8=V8Delivery(verse_id=VERSE, sale_id=sid, v8_account=PLAYER.address, expected_amount_vx=299, sales=fake_sales.sales))
+        db_session.add(Receipt(store=Store.V8, package_name="x", data={}, agent_addr=AGENT, avatar_addr=AVATAR, order_id=key,
+                               purchased_at=datetime.now(timezone.utc), product_id=p.id, planet_id=PLANET.encode()))
+        with pytest.raises(IntegrityError):
+            db_session.commit()
+        db_session.rollback()
+        assert client.send_mock.call_count == 1
+
+    def test_E_expired_order_still_matches(self, client, db_session, fake_sales):
+        """🟢: 조회로 EXPIRED 가 찍힌 주문도 서명 시각 창 안에 온 결제면 붙여 지급(환불 아님)."""
+        p = make_product(db_session)
+        oid = intent(client, p).json()["orderId"]
+        o = db_session.scalar(select(V8Order).where(V8Order.verse_id == VERSE))
+        o.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db_session.commit()
+        assert client.get(f"/api/v8/orders/{oid}", headers={"X-V8-Auth": game_token()}).json()["status"] == "EXPIRED"
+        fake_sales.add(p.google_sku, 299)
+        w, _ = webhook_request(client, sku=p.google_sku)
+        assert w.json()["result"] == "delivered" and fake_sales.refunds == []
+
+    def test_stage_must_match(self, client, db_session, fake_sales, v8_config, monkeypatch):
+        """🟡: PREVIEW 알림에 PROD 판매(또는 반대)를 붙이지 않는다."""
+        monkeypatch.setattr(v8_config, "v8_allowed_stages", ["PROD", "PREVIEW"])
+        p = make_product(db_session)
+        intent(client, p)
+        fake_sales.add(p.google_sku, 299, stage="PROD")
+        w, _ = webhook_request(client, sku=p.google_sku, stage="PREVIEW")
+        assert w.status_code == 503 and w.json()["result"] == "sale_not_visible"
+        client.send_mock.assert_not_called()
+
+    def test_amount_checked_against_order_price(self, client, db_session, fake_sales):
+        """🟢: 주문 뒤 가격표가 바뀌어도 결제한(주문 시점) 금액으로 대조한다."""
+        p = make_product(db_session)
+        intent(client, p)
+        vx = db_session.scalar(select(Price).where(Price.product_id == p.id, Price.store == Store.V8))
+        vx.price = 399
+        db_session.commit()
+        fake_sales.add(p.google_sku, 299)
+        assert webhook_request(client, sku=p.google_sku)[0].json()["result"] == "delivered"
+
+    def test_refunded_sale_not_reused(self, client, db_session, fake_sales):
+        """🟡: 주문 없는 결제로 환불한 판매는 다음 알림·주문에 다시 쓰지 않는다."""
+        p = make_product(db_session)
+        sid = fake_sales.add(p.google_sku, 299)
+        assert webhook_request(client, sku=p.google_sku)[0].json()["result"] == "no_order_refunded"
+        assert db_session.scalar(select(V8Event).where(V8Event.sale_id == sid)) is not None
+        intent(client, p)
+        w, _ = webhook_request(client, sku=p.google_sku)  # 새 판매가 아직 없다 → 환불한 판매를 붙이지 않고 대기
+        assert w.status_code == 503 and fake_sales.refunds == [sid]
+        client.send_mock.assert_not_called()
+
+    def test_non_ascii_signature_is_401(self, client, db_session, fake_sales):
+        p = make_product(db_session)
+        t = int(time.time())
+        body = json.dumps({"eventId": "x", "eventType": "vx_shop.purchase", "verseId": VERSE, "account": PLAYER.address,
+                           "productId": p.google_sku, "quantity": 1, "stage": "PROD", "timestamp": t}).encode()
+        r = client.post("/api/v8/webhook", content=body,
+                        headers={"X-V8-Event-Id": "x", "X-V8-Timestamp": str(t), "X-V8-Signature": b"\xe9" * 64})  # latin-1 바이트(비ASCII)
+        assert r.status_code == 401
+
+    def test_intent_rejects_bad_avatar(self, client, db_session):
+        p = make_product(db_session)
+        assert intent(client, p, avatarAddress="0x1234").status_code == 400
+        assert intent(client, p, agentAddress="0x" + "g" * 40).status_code == 400

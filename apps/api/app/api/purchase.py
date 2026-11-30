@@ -1,5 +1,6 @@
 import base64
 import logging
+from dataclasses import dataclass
 import os
 import urllib.parse
 from datetime import datetime, timedelta, timezone
@@ -51,7 +52,6 @@ from sqlalchemy.orm import joinedload, with_loader_criteria
 from starlette.responses import JSONResponse
 
 from app.celery import send_to_worker
-from app.v8_client import get_v8_sales_client
 from app.config import config
 from app.dependencies import session
 from app.exceptions import InsufficientUserDataException, ReceiptNotFoundException
@@ -333,6 +333,8 @@ def retry_product(
 
     ** Retry from client's pending IAP purchase data.**
     """
+    if receipt_data.store in V8_STORES:
+        raise ValueError("V8 (VX) payments are retried only by the V8 webhook")
     order_id, product_id, purchased_at = get_order_data(receipt_data)
     prev_receipt = sess.scalar(
         select(Receipt).where(
@@ -396,6 +398,24 @@ def retry_product(
     )
 
 
+V8_STORES = (Store.V8, Store.V8_TEST)
+
+
+@dataclass
+class V8Delivery:
+    """V8(VX) 결제를 지급 경로로 넘길 때만 쓰는 내부 값 — app/api/v8.py 웹훅이 만든다(공개 경로로는 못 만든다).
+
+    판매 목록은 웹훅이 잠금·트랜잭션 밖에서 한 번 읽은 것을 그대로 쓴다(여기서 다시 V8 에 묻지 않는다).
+    금액은 주문 시점 가격(`v8_order.price_vx`) — 주문 뒤 가격표가 바뀌어도 결제한 금액으로 대조한다.
+    """
+
+    verse_id: str
+    sale_id: str
+    v8_account: str
+    expected_amount_vx: int
+    sales: list
+
+
 @router.post("/request", response_model=ReceiptDetailSchema)
 def request_product(
     receipt_data: ReceiptSchema,
@@ -403,6 +423,19 @@ def request_product(
         PackageName | None, Header()
     ] = PackageName.NINE_CHRONICLES_M,
     sess=Depends(session),
+):
+    # V8(VX) 결제는 서명된 V8 알림(/api/v8/webhook)으로만 받는다. 공개 경로에 store=V8 을 열어 두면
+    #   판매 1건으로 orderId·store 만 바꿔 여러 번 지급받거나 남의 판매를 가로챌 수 있다.
+    if receipt_data.store in V8_STORES:
+        raise ValueError("V8 (VX) payments are accepted only through /api/v8/webhook")
+    return _request_product(receipt_data, x_iap_packagename=x_iap_packagename, sess=sess)
+
+
+def _request_product(
+    receipt_data: ReceiptSchema,
+    x_iap_packagename: PackageName = PackageName.NINE_CHRONICLES_M,
+    sess=None,
+    v8: Optional[V8Delivery] = None,
 ):
     """
     # Purchase Request
@@ -466,12 +499,35 @@ def request_product(
         {"key": f"{receipt_data.store.value}:{order_id}"},
     )
 
+    is_v8 = receipt_data.store in V8_STORES
+    if is_v8:
+        # 중복 확인보다 먼저 — 다른 라벨·다른 verse·형식이 다른 order_id 로 이미 있는 영수증에 닿지 못하게
+        if v8 is None:
+            raise ValueError("V8 (VX) payments are accepted only through /api/v8/webhook")
+        if receipt_data.store != config.v8_store:
+            raise ValueError(f"V8 store must be {config.v8_store.name} on this deployment")
+        if not any(k.lower() == v8.verse_id.lower() for k in config.v8_verses):
+            raise ValueError(f"V8 verse not allowed: {v8.verse_id}")
+        if order_id != f"v8:{v8.verse_id}:{v8.sale_id}":
+            raise ValueError("V8 order_id must be v8:<verseId>:<saleId>")
     prev_receipt = sess.scalar(
         select(Receipt).where(
-            Receipt.store == receipt_data.store, Receipt.order_id == order_id
+            # V8 은 라벨(V8/V8_TEST)을 합쳐 본다 — 같은 판매(order_id)는 한 영수증만(DB 유일 색인도 같은 범위)
+            Receipt.store.in_(V8_STORES) if is_v8 else Receipt.store == receipt_data.store,
+            Receipt.order_id == order_id,
         )
     )
-    if prev_receipt:
+    resume_receipt = None
+    if prev_receipt and is_v8 and prev_receipt.tx_status is None and prev_receipt.status in (
+        ReceiptStatus.INIT,
+        ReceiptStatus.VALIDATION_REQUEST,
+    ):
+        # V8 웹훅 재시도: 앞 시도가 지급 메시지 발행 전(또는 발행 중) 일시 오류로 멈춘 영수증. "미지급"으로 단정해
+        #   환불하지 않는다(발행이 실제로 됐다면 지급·환불이 동시에 일어난다) — 같은 영수증으로 검증·지급을 다시 한다.
+        #   같은 영수증 uuid 로 다시 발행돼도 워커는 영수증의 tx 를 재사용한다(send_product_task.create_tx).
+        logger.warning(f"[V8_RESUME] resuming receipt {prev_receipt.uuid} status={prev_receipt.status.name}")
+        resume_receipt = prev_receipt
+    elif prev_receipt:
         logger.debug(f"prev. receipt exists: {prev_receipt.uuid}")
         # This early return exists for idempotency: the same order arriving twice must
         # not create a second receipt. But the client confirms (= consumes and, on
@@ -556,8 +612,8 @@ def request_product(
             .options(joinedload(Product.fungible_item_list))
             .where(Product.active.is_(True), Product.id == product_id)
         )
-    elif receipt_data.store in (Store.V8, Store.V8_TEST):
-        # V8 VX 결제 — /api/v8/webhook 이 판매를 주문에 붙인 뒤 이 함수로 넘긴다(웹 결제와 같은 길).
+    elif is_v8:
+        # V8 VX 결제 — /api/v8/webhook 이 판매를 주문에 붙인 뒤 V8Delivery 와 함께 넘긴다(공개 경로는 위에서 거절).
         #   영수증을 만들기 전에 끝내야 하는 전제조건이라 raise_error 가 아니라 ValueError 다.
         if x_iap_packagename != PackageName.NINE_CHRONICLES_V8:
             raise ValueError(
@@ -602,17 +658,21 @@ def request_product(
             )
 
     # Save incoming data first
-    receipt = Receipt(
-        store=receipt_data.store,
-        package_name=x_iap_packagename.value,
-        data=receipt_data.data,
-        agent_addr=receipt_data.agentAddress.lower(),
-        avatar_addr=receipt_data.avatarAddress.lower(),
-        order_id=order_id,
-        purchased_at=purchased_at,
-        product_id=product.id if product is not None else None,
-        planet_id=receipt_data.planetId.value,
-    )
+    if resume_receipt is not None:
+        receipt = resume_receipt
+        receipt.msg = None
+    else:
+        receipt = Receipt(
+            store=receipt_data.store,
+            package_name=x_iap_packagename.value,
+            data=receipt_data.data,
+            agent_addr=receipt_data.agentAddress.lower(),
+            avatar_addr=receipt_data.avatarAddress.lower(),
+            order_id=order_id,
+            purchased_at=purchased_at,
+            product_id=product.id if product is not None else None,
+            planet_id=receipt_data.planetId.value,
+        )
     sess.add(receipt)
     sess.commit()
     sess.refresh(receipt)
@@ -798,13 +858,13 @@ def request_product(
             else config.stripe_secret_key
         )
 
-        # 상품 가격 조회 (스토어 타입 무시하고 첫 번째 가격 사용)
-        #   단 V8 VX 가격 행(Price(store=V8, currency=VX))은 제외한다 — 그 행이 먼저 잡히면 VX 정수를
-        #   달러로 읽어 Stripe 금액 대조가 깨진다(V8 결제 도입 때 함께 막음).
+        # 상품 가격 조회 — USD 행만(V8 VX 가격 행 Price(store=V8, currency=VX) 이 잡히면 VX 정수를 달러로 읽어
+        #   Stripe 금액 대조가 깨진다). 예전엔 "스토어 무시하고 첫 번째 행"이었다.
         price = sess.scalar(
             select(Price)
-            .where(Price.product_id == product.id, Price.currency != "VX", Price.store.notin_((Store.V8, Store.V8_TEST)))
-            .order_by(Price.id)
+            .where(Price.product_id == product.id, Price.currency == "USD", Price.store.notin_((Store.V8, Store.V8_TEST)))
+            # 구글 가격 동기화가 매번 새 행을 넣고 옛 행을 끈다 → 켜진 최신 USD 행(/admin/prices/v8/sync 와 같은 기준)
+            .order_by(Price.active.desc(), Price.id.desc())
             .limit(1)
         )
         if not price:
@@ -852,36 +912,22 @@ def request_product(
                 ValueError(f"Stripe payment validation failed: {msg}"),
             )
     ## V8 (VX)
-    elif receipt_data.store in (Store.V8, Store.V8_TEST):
+    elif is_v8:
         # validate_web 의 자리 — 결제 상대(V8)가 확인해 준 판매가 이 주문의 결제가 맞는가.
+        #   판매 목록은 웹훅이 잠금 밖에서 읽어 넘긴 것(V8Delivery.sales), 금액은 주문 시점 가격.
         if not product:
             receipt.status = ReceiptStatus.INVALID
             raise_error(sess, receipt, ValueError(f"Product not found: {product_id}"))
-        price = sess.scalar(
-            select(Price)
-            .where(Price.product_id == product.id, Price.store == Store.V8, Price.currency == "VX")
-            .order_by(Price.id.desc())
-            .limit(1)
-        )
-        if not price or int(price.price) <= 0:
-            receipt.status = ReceiptStatus.INVALID
-            raise_error(sess, receipt, ValueError(f"V8 VX price not found for product {product.id}"))
-        sale_id = str(receipt_data.data.get("saleId") or "")
-        verse_id = str(receipt_data.data.get("verseId") or "")
-        v8_account = str(receipt_data.data.get("v8Account") or "").lower()
-        try:
-            sales = get_v8_sales_client().list_sales(verse_id)
-        except Exception as e:  # 일시 오류 — 영수증을 INVALID 로 굳히지 않는다(웹훅이 5xx 로 재시도)
-            receipt.msg = f"V8 sales lookup failed :: {e}"
-            sess.add(receipt)
-            sess.commit()
-            raise
+        sale_id = v8.sale_id
+        verse_id = v8.verse_id
+        v8_account = v8.v8_account.lower()
+        sales = v8.sales
         sale = next((x for x in sales if str(x.get("id")) == sale_id), None)
         success, msg = validate_v8_sale(
             sale,
             account=v8_account,
             sku=product.google_sku,
-            expected_amount_vx=int(price.price),
+            expected_amount_vx=int(v8.expected_amount_vx),
             allowed_stages=config.v8_allowed_stages,
         )
         if success:

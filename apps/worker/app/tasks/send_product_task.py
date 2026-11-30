@@ -102,12 +102,16 @@ def create_tx(sess: Session, account: Account, receipt: Receipt) -> bytes:
         raise ValueError(error_msg)
 
     package_name = PackageName(receipt.package_name)
+    is_v8 = package_name == PackageName.NINE_CHRONICLES_V8
     memo = json.dumps(
         {
             "iap": {
                 "g_sku": product.google_sku,
+                # V8(VX) 결제는 앱스토어 결제가 아니다 — a_sku 대신 v_sku 로 결제 수단을 표시한다(클라 알림은 g_sku 로 상품을 찾는다)
                 "a_sku": (
-                    product.apple_sku_k
+                    None
+                    if is_v8
+                    else product.apple_sku_k
                     if package_name == PackageName.NINE_CHRONICLES_K
                     else product.apple_sku
                 ),
@@ -117,6 +121,7 @@ def create_tx(sess: Session, account: Account, receipt: Receipt) -> bytes:
                     if package_name == PackageName.NINE_CHRONICLES_WEB
                     else None
                 ),
+                **({"v_sku": product.google_sku} if is_v8 else {}),
             }
         }
     )
