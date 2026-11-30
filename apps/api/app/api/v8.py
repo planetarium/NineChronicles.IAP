@@ -520,8 +520,7 @@ def process_event(sess, body: dict) -> JSONResponse:
         if st == V8OrderStatus.NEEDS_REVIEW:
             # 워커가 그사이 지급했으면(tx_status) 여기서 닫는다. 아니면 그대로(재발행·확정은 운영 재처리)
             r = sess.get(Receipt, order.receipt_id) if order.receipt_id else None
-            if r is not None and r.tx_status is not None:
-                _close_delivered(sess, order, r)
+            if r is not None and r.tx_status is not None and _close_delivered(sess, order, r):
                 return _finish(sess, event_id, "delivered", order.id, order.sale_id, orderId=str(order.uuid))
             return _finish(sess, event_id, "needs_review", order.id, order.sale_id, orderId=str(order.uuid))
         if st in (V8OrderStatus.REFUND_REQUESTED, V8OrderStatus.FAILED, V8OrderStatus.REFUND_FAILED, V8OrderStatus.REFUNDED):
@@ -627,6 +626,12 @@ def process_event(sess, body: dict) -> JSONResponse:
 
     order = sess.get(V8Order, order_pk)
     order.receipt_id = receipt.id
+    if receipt.status == ReceiptStatus.VALID and receipt.tx_status is None and receipt.msg:
+        # 시즌패스 지급 불확실(5xx·연결 끊김 — 다른 스토어처럼 VALID+msg). 환불하지 않고, 지급으로 단정하지도 않는다 → 운영 확인
+        order.status = V8OrderStatus.NEEDS_REVIEW
+        order.msg = f"grant uncertain: {receipt.msg}"
+        logger.error(f"[V8_NEEDS_REVIEW] order={order_uuid} sale={sale_id} receipt={receipt.uuid} grant uncertain :: {receipt.msg}")
+        return _finish(sess, event_id, "needs_review", order_pk, sale_id, orderId=order_uuid)
     if receipt.status == ReceiptStatus.VALID or receipt.tx_status is not None:
         order.status = V8OrderStatus.DELIVERED
         order.msg = None
@@ -644,11 +649,17 @@ def process_event(sess, body: dict) -> JSONResponse:
     return _finish(sess, event_id, f"rejected_{result}", order_pk, sale_id, orderId=order_uuid, saleId=sale_id)
 
 
-def _close_delivered(sess, order: V8Order, receipt: Receipt) -> None:
+def _close_delivered(sess, order: V8Order, receipt: Receipt) -> bool:
     """NEEDS_REVIEW 였던 주문을 지급 완료로 닫는다(워커 tx 가 생겼다). 영수증이 아직 VALID 가 아니면(발행 뒤 마일리지·커밋 전에
-    멈춤, 발행 뒤 재검증 거절) VALID 로 올리고 그때 빠진 마일리지를 더한다 — VALID 와 마일리지는 정상 흐름에서 같은 커밋이다."""
+    멈춤, 발행 뒤 재검증 거절) VALID 로 올리고 그때 빠진 마일리지를 더한다 — VALID 와 마일리지는 정상 흐름에서 같은 커밋이다.
+    웹훅 재전달과 운영 재처리가 동시에 닫을 수 있으니 주문·영수증 행을 잠그고 다시 읽은 뒤 판정한다(마일리지 이중 적립 방지)."""
     from app.utils import upsert_mileage
 
+    order = sess.scalar(select(V8Order).where(V8Order.id == order.id).with_for_update().execution_options(populate_existing=True))
+    receipt = sess.scalar(select(Receipt).where(Receipt.id == receipt.id).with_for_update().execution_options(populate_existing=True))
+    if order.status != V8OrderStatus.NEEDS_REVIEW or receipt.tx_status is None:
+        sess.commit()
+        return order.status == V8OrderStatus.DELIVERED
     if receipt.status != ReceiptStatus.VALID:
         product = sess.get(Product, receipt.product_id)
         receipt.status = ReceiptStatus.VALID
@@ -666,6 +677,12 @@ def _close_delivered(sess, order: V8Order, receipt: Receipt) -> None:
             ev.processed_at = ev.processed_at or _now()
     sess.commit()
     logger.warning(f"[V8_DELIVERED] order={order.uuid} receipt={receipt.uuid} closed from needs_review")
+    return True
+
+
+V8_REPUBLISH_COUNT = "v8RepublishCount"
+V8_REPUBLISH_LIMIT = 5
+ORPHAN_LOCK_TIMEOUT = "10s"
 
 
 def _settle_needs_review(sess, order: V8Order, dry_run: bool) -> dict:
@@ -673,6 +690,9 @@ def _settle_needs_review(sess, order: V8Order, dry_run: bool) -> dict:
     - 영수증에 tx_status 가 있으면(워커가 지급) → DELIVERED 로 닫고 VALID·마일리지 마무리
     - 없으면 발행 표시 뒤 유예(V8_PUBLISH_GRACE_SECONDS)가 지났을 때 같은 uuid 로 다시 발행(워커 행 잠금이 tx 를 하나로).
       표시 시각을 새로 찍어 재처리마다 연달아 발행하지 않는다. 다음 재처리(또는 웹훅 재전달)가 tx 를 보고 닫는다.
+    - 재발행은 영수증이 지급 전 상태(INIT·VALIDATION_REQUEST)일 때만. 거절 상태(INVALID·TIME_LIMIT·PURCHASE_LIMIT_EXCEED 등 —
+      발행 시도 뒤 재검증이 거절, 예: V8 쪽에서 판매가 환불됨)는 다시 발행하면 돌려준 판매에 지급하게 되므로 보고만.
+    - 재발행 횟수는 영수증 data 에 세고 V8_REPUBLISH_LIMIT 회를 넘으면 사람 확인.
     - 시즌패스 상품(tx 가 안 생김)·영수증 없음 → 사람 확인(보고만)."""
     import app.api.purchase as purchase_mod
     from shared.models.product import is_season_pass_product
@@ -685,18 +705,23 @@ def _settle_needs_review(sess, order: V8Order, dry_run: bool) -> dict:
     if receipt.tx_status is not None:
         out["plan"] = "close_delivered"
         if not dry_run:
-            _close_delivered(sess, order, receipt)
-            out["result"] = "delivered"
+            out["result"] = "delivered" if _close_delivered(sess, order, receipt) else "skipped_changed"
         return out
     product = sess.get(Product, receipt.product_id)
     if product is None or is_season_pass_product(product):
         return {**out, "result": "manual_season_pass"}
+    if receipt.status not in (ReceiptStatus.INIT, ReceiptStatus.VALIDATION_REQUEST):
+        return {**out, "result": "manual_rejected_after_publish", "receiptStatus": receipt.status.name}
+    count = int((receipt.data or {}).get(V8_REPUBLISH_COUNT) or 0)
+    if count >= V8_REPUBLISH_LIMIT:
+        return {**out, "result": "manual_republish_limit", "republished": count}
     marked = (receipt.data or {}).get(purchase_mod.V8_PUBLISH_MARK)
     age = time.time() - float(marked) if marked else None
     if age is not None and age < purchase_mod.V8_PUBLISH_GRACE_SECONDS:
         return {**out, "result": "waiting"}
     out["plan"] = "republish"
     if not dry_run:
+        receipt.data = {**(receipt.data or {}), V8_REPUBLISH_COUNT: count + 1}
         purchase_mod._mark_v8_publish(sess, receipt)
         sess.commit()
         try:
@@ -772,7 +797,7 @@ def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: in
        (시즌패스 상품은 사람 확인). 환불하지 않는다
     4) 주문 없는 미환불 판매(어떤 주문·이벤트·영수증에도 안 쓰인 최근 판매, 허용 stage, 대조 시간 + 10분 유예가 지난 것) →
        (계정, 상품) 잠금 → 다시 확인 → 이벤트로 선점 기록 → 환불. 동시 재처리가 먼저 선점했으면 건너뛴다."""
-    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.exc import IntegrityError, OperationalError
 
     from shared.utils.v8 import sale_stage
 
@@ -834,7 +859,7 @@ def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: in
             ev_id = f"orphan:{verse}:{sid}"
             try:
                 # 웹훅과 같은 (계정, 상품) 잠금 → 그 안에서 다시 확인 → 이벤트로 판매 선점(유일 제약) → 커밋(잠금 해제) → 환불
-                sess.execute(text("SET LOCAL lock_timeout = '10s'"))
+                sess.execute(text(f"SET LOCAL lock_timeout = '{ORPHAN_LOCK_TIMEOUT}'"))
                 sess.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"v8acct:{account}:{sku}"})
                 if _used_sale_ids(sess, verse, [sid]):
                     sess.commit()
@@ -848,6 +873,11 @@ def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: in
             except IntegrityError:
                 sess.rollback()
                 actions[-1]["result"] = "skipped_concurrent"
+                continue
+            except OperationalError as ex:  # lock_timeout — 같은 (계정, 상품) 웹훅이 처리 중. 이 판매만 다음 재처리로
+                sess.rollback()
+                actions[-1]["result"] = "skipped_lock_timeout"
+                logger.warning(f"[V8_ORPHAN] lock timeout sale={sid} :: {ex.orig.__class__.__name__ if ex.orig else ex}")
                 continue
             actions[-1]["result"] = _refund(sess, verse, sid, ev_id, None, "orphan sale (no order/event)", sales)
             _finish(sess, ev_id, f"orphan_{actions[-1]['result']}")

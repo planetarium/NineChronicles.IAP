@@ -1153,4 +1153,115 @@ class TestV8PassProducts:
         w, eid = webhook_request(client, sku=p.google_sku)
         assert w.status_code == 503
         w2, _ = webhook_request(client, sku=p.google_sku, event_id=eid)
-        assert w2.json()["result"] in ("delivered", "needs_review") and fake_sales.refunds == []
+        assert w2.json()["result"] == "needs_review" and fake_sales.refunds == []
+        db_session.expire_all()
+        o = db_session.scalar(select(V8Order).where(V8Order.verse_id == VERSE))
+        assert o.status == V8OrderStatus.NEEDS_REVIEW and o.msg.startswith("grant uncertain")
+
+
+# ───────────────────────────────────────────── 네 번째 확인 리뷰(11/30)
+
+
+def _raise_then_needs_review(client, db_session, fake_sales, p, refund_on_v8=False):
+    """발행 예외(큐에 안 들어감) → (V8 쪽 환불) → 재시도 → 주문 NEEDS_REVIEW 까지."""
+    sid = fake_sales.add(p.google_sku, 299)
+    client.send_mock.side_effect = RuntimeError("broker down")
+    w, eid = webhook_request(client, sku=p.google_sku)
+    assert w.status_code == 503
+    client.send_mock.side_effect = None
+    if refund_on_v8:
+        fake_sales.sales[-1]["refundedAt"] = datetime.now(timezone.utc).isoformat()
+    return sid, eid
+
+
+class TestFourthReview:
+    def test_K_rejected_after_raise_is_not_republished(self, client, db_session, fake_sales, admin_headers):
+        """🟡 발행 예외 → 재시도 때 V8 쪽 판매가 환불됨(분쟁) → 재검증 거절 → NEEDS_REVIEW. reprocess 는 재발행하지 않는다
+        (돌려준 판매에 지급하게 된다) — manual_rejected_after_publish 로 보고만."""
+        p = make_product(db_session)
+        intent(client, p)
+        sid, eid = _raise_then_needs_review(client, db_session, fake_sales, p, refund_on_v8=True)
+        w2, _ = webhook_request(client, sku=p.google_sku, event_id=eid)
+        assert w2.json()["result"] == "needs_review"
+        key = f"v8:{VERSE}:{sid}"
+        r = db_session.scalar(select(Receipt).where(Receipt.order_id == key))
+        assert r.status == ReceiptStatus.INVALID
+        _age_publish_mark(db_session, key, 500)
+        sends = client.send_mock.call_count
+        run = client.post("/api/admin/v8/reprocess?dry_run=false", headers=admin_headers).json()
+        assert run["actions"] == [] and client.send_mock.call_count == sends
+        db_session.expire_all()
+        o = db_session.scalar(select(V8Order).where(V8Order.verse_id == VERSE))
+        assert o.status == V8OrderStatus.NEEDS_REVIEW and fake_sales.refunds == []
+        from app.api.v8 import _settle_needs_review
+
+        assert _settle_needs_review(db_session, o, dry_run=True)["result"] == "manual_rejected_after_publish"
+
+    def test_republish_limit(self, client, db_session, fake_sales, admin_headers):
+        """🟢 재발행은 V8_REPUBLISH_LIMIT 회까지 — 넘으면 사람 확인."""
+        import app.api.purchase as pm
+        from app.api.v8 import V8_REPUBLISH_LIMIT
+
+        p = make_product(db_session)
+        intent(client, p)
+        sid = fake_sales.add(p.google_sku, 299)
+        key = f"v8:{VERSE}:{sid}"
+        with patch.object(pm, "upsert_mileage", side_effect=_flaky_mileage(pm)):
+            w, eid = webhook_request(client, sku=p.google_sku)
+            _age_publish_mark(db_session, key, 500)
+            assert webhook_request(client, sku=p.google_sku, event_id=eid)[0].json()["result"] == "needs_review"
+        results = []
+        for _ in range(V8_REPUBLISH_LIMIT + 2):
+            _age_publish_mark(db_session, key, 500)
+            run = client.post("/api/admin/v8/reprocess?dry_run=false", headers=admin_headers).json()
+            results.append([a.get("result") for a in run["actions"]])
+        assert results == [["republished"]] * V8_REPUBLISH_LIMIT + [[], []], results
+        assert client.send_mock.call_count == 1 + V8_REPUBLISH_LIMIT
+        o = db_session.scalar(select(V8Order).where(V8Order.verse_id == VERSE))
+        from app.api.v8 import _settle_needs_review
+
+        assert _settle_needs_review(db_session, o, dry_run=True)["result"] == "manual_republish_limit"
+
+    def test_close_delivered_twice_credits_mileage_once(self, client, db_session, fake_sales):
+        """🟢 웹훅 재전달과 재처리가 같이 닫아도 마일리지는 한 번 — 행 잠금 뒤 다시 읽어 판정."""
+        import app.api.purchase as pm
+        from app.api.v8 import _close_delivered
+        from shared.enums import TxStatus
+
+        p = make_product(db_session)
+        intent(client, p)
+        sid = fake_sales.add(p.google_sku, 299)
+        key = f"v8:{VERSE}:{sid}"
+        with patch.object(pm, "upsert_mileage", side_effect=_flaky_mileage(pm)):
+            w, eid = webhook_request(client, sku=p.google_sku)
+            _age_publish_mark(db_session, key, 500)
+            webhook_request(client, sku=p.google_sku, event_id=eid)
+        r = db_session.scalar(select(Receipt).where(Receipt.order_id == key))
+        r.tx_status = TxStatus.STAGED
+        db_session.commit()
+        o = db_session.scalar(select(V8Order).where(V8Order.verse_id == VERSE))
+        stale_o, stale_r = o, r  # 둘 다 "아직 NEEDS_REVIEW·INIT" 를 본 두 처리기
+        assert _close_delivered(db_session, stale_o, stale_r) is True
+        assert _close_delivered(db_session, stale_o, stale_r) is True  # 이미 닫힘 — 다시 적립 안 함
+        assert db_session.scalar(select(Mileage).where(Mileage.agent_addr == AGENT)).mileage == 48
+
+    def test_orphan_lock_timeout_skips_only_that_sale(self, client, db_session, fake_sales, admin_headers, db_engine, monkeypatch):
+        """🟢 orphan 잠금 시간 초과(같은 (계정, 상품) 웹훅 처리 중)는 그 판매만 건너뛴다."""
+        import app.api.v8 as v8mod
+        from sqlalchemy import text as sql_text
+
+        monkeypatch.setattr(v8mod, "ORPHAN_LOCK_TIMEOUT", "200ms")
+        old = datetime.now(timezone.utc) - timedelta(hours=1)
+        busy = fake_sales.add("g_pkg_busy", 500, created=old)
+        free = fake_sales.add("g_pkg_free", 500, created=old)
+        holder = db_engine.connect()
+        try:
+            holder.execute(sql_text("SELECT pg_advisory_lock(hashtext(:k))"),
+                           {"k": f"v8acct:{PLAYER.address.lower()}:g_pkg_busy"})
+            run = client.post("/api/admin/v8/reprocess?dry_run=false", headers=admin_headers).json()
+        finally:
+            holder.execute(sql_text("SELECT pg_advisory_unlock_all()"))
+            holder.close()
+        res = {a["saleId"]: a["result"] for a in run["actions"] if a["action"] == "refund_orphan_sale"}
+        assert res == {busy: "skipped_lock_timeout", free: "refunded"}, run
+        assert fake_sales.refunds == [free]
