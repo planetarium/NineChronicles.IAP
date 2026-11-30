@@ -12,7 +12,7 @@ from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
 
 from shared.enums import ProductAssetUISize, ProductRarity, ProductType, Store
-from shared.models.product import Price, Product
+from shared.models.product import Category, Price, Product, category_product_table
 from shared.utils.v8 import vx_price_from_usd
 
 
@@ -44,6 +44,18 @@ def main():
                 s.add(Price(product_id=pid, store=Store.V8, currency="VX", price=vx_price_from_usd(usd["price"]), active=True))
             n += 1
         s.execute(text("SELECT setval(pg_get_serial_sequence('product','id'), (SELECT max(id) FROM product))"))
+        # 카테고리도 같은 번호로(켜진 카테고리에 있어야 게임 상점 카탈로그 = intent 허용, app/catalog.py)
+        for c in cats:
+            if not s.get(Category, c["id"]):
+                s.add(Category(id=c["id"], name=c.get("name") or f"cat{c['id']}", order=c.get("order") or 0, active=True,
+                               l10n_key=c.get("l10n_key") or f"CAT{c['id']}"))
+                s.flush()
+            for p in c["product_list"]:
+                if not s.execute(select(category_product_table.c.product_id).where(
+                        category_product_table.c.category_id == c["id"],
+                        category_product_table.c.product_id == p["id"])).first():
+                    s.execute(category_product_table.insert().values(category_id=c["id"], product_id=p["id"]))
+        s.execute(text("SELECT setval(pg_get_serial_sequence('category','id'), (SELECT max(id) FROM category))"))
         s.commit()
     print(json.dumps({"inserted": n, "total": len(seen)}))
 

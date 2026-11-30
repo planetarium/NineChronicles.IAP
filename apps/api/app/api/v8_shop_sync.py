@@ -32,6 +32,7 @@ from shared.utils.v8_shop import (
 )
 from sqlalchemy import or_, select
 
+from app.catalog import cash_catalog_product_ids
 from app.config import config
 from app.dependencies import session
 from app.utils import verify_token
@@ -84,7 +85,7 @@ def _image_url(product: Product) -> Optional[str]:
     return f"{host}/{path}"
 
 
-def _source(product: Product, vx: Optional[int]) -> SourceProduct:
+def _source(product: Product, vx: Optional[int], listed: bool = True) -> SourceProduct:
     # 캐릭터 한도: IAP 는 시즌패스 상품의 account_limit 을 아바타 기준으로 센다(purchase.py use_avatar=True).
     #   그 밖의 상품은 계정(에이전트) 기준이다.
     avatar_based = is_season_pass_product(product)
@@ -102,6 +103,7 @@ def _source(product: Product, vx: Optional[int]) -> SourceProduct:
         weekly_limit=product.weekly_limit,
         vx_price=vx,
         image_url=_image_url(product),
+        listed=listed,
     )
 
 
@@ -142,6 +144,7 @@ def _plans(sess, verse_items: list[dict], product_ids: list[int], skus: list[str
             extra = sess.scalars(select(Product).where(Product.google_sku.in_(same_sku), Product.id.notin_(selected_ids))).all()
             products = sorted([*selected, *extra], key=lambda p: p.id)
     prices = _v8_prices(sess, [p.id for p in products])
+    listed = cash_catalog_product_ids(sess, [p.id for p in products])
     by_sku_v8 = {str(x.get("productId")): x for x in verse_items}
 
     plans: list[Plan] = []
@@ -153,7 +156,7 @@ def _plans(sess, verse_items: list[dict], product_ids: list[int], skus: list[str
             continue
         groups.setdefault(p.google_sku, []).append(p)
     for sku, group in groups.items():
-        srcs = [_source(p, prices.get(p.id)) for p in group]
+        srcs = [_source(p, prices.get(p.id), p.id in listed) for p in group]
         if len(srcs) == 1:
             chosen, others = srcs[0], []
         else:

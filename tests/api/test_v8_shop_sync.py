@@ -172,12 +172,25 @@ def api(db_session, fake_v8, monkeypatch):
         app.dependency_overrides.pop(verify_token, None)
 
 
-def make_product(db_session, sku, *, vx=299, ptype=ProductType.IAP, active=True, path=None, **kw) -> Product:
+def list_in_category(db_session, product, active=True) -> None:
+    """게임 상점 카탈로그에 실리려면 켜진 카테고리에 들어 있어야 한다(app/catalog.py)."""
+    from shared.models.product import Category, category_product_table
+
+    cat = Category(name="V8Sync", order=1, active=active, l10n_key="V8SYNC")
+    db_session.add(cat)
+    db_session.flush()
+    db_session.execute(category_product_table.insert().values(category_id=cat.id, product_id=product.id))
+    db_session.flush()
+
+
+def make_product(db_session, sku, *, vx=299, ptype=ProductType.IAP, active=True, path=None, listed=True, **kw) -> Product:
     p = Product(name=kw.pop("name", f"Name {sku}"), google_sku=sku, apple_sku=sku + "_a", apple_sku_k=sku + "_k",
                 product_type=ptype, active=active, size=ProductAssetUISize.ONE_BY_ONE,
                 path=path or f"shop/images/product/list/{sku}.png", l10n_key=sku.upper(), mileage=0, **kw)
     db_session.add(p)
     db_session.flush()
+    if listed:
+        list_in_category(db_session, p)
     if vx is not None:
         db_session.add(Price(product_id=p.id, store=Store.V8, currency="VX", price=vx, active=True))
     db_session.commit()
@@ -270,6 +283,10 @@ class TestPlan:
     def test_not_yet_open_is_created_with_start_date(self):
         plan = plan_product(src(open_at=NOW + timedelta(days=1)), None, NOW)
         assert plan.action == "create" and plan.payload["purchaseConstraints"]["purchaseStartDate"] == "2026-12-02T12:00:00Z"
+
+    def test_not_listed(self):
+        assert plan_product(src(listed=False), None, NOW).reason == "not_in_catalog"
+        assert plan_product(src(listed=False), {"id": 5, "isActive": True}, NOW).action == "deactivate"
 
     def test_inactive_absent_or_already_inactive(self):
         assert plan_product(src(active=False), None, NOW).action == "skip"
@@ -438,6 +455,18 @@ class TestSyncApi:
         r = sync(api, ids=[p.id], dry_run=False)
         assert by_sku(r, p.google_sku)["changes"] == {"stock": {"from": 10, "to": V8_STOCK}}
         assert fake_v8.by_sku(p.google_sku)["stock"] == V8_STOCK
+
+    def test_not_in_catalog_not_uploaded_and_deactivated(self, api, db_session, fake_v8):
+        hidden = make_product(db_session, "g_pkg_hidden_t1", listed=False)
+        off_cat = make_product(db_session, "g_pkg_offcat_t1", listed=False)
+        list_in_category(db_session, off_cat, active=False)
+        point = make_product(db_session, "g_pkg_point_t1", point_shop_grantable=True)
+        db_session.commit()
+        fake_v8.seed(VERSE, point.google_sku, isActive=True)  # 예전에 올라간 포인트샵 상품
+        r = sync(api, skus=[hidden.google_sku, off_cat.google_sku, point.google_sku])
+        got = {x["sku"]: (x["action"], x.get("reason")) for x in r.json()["items"]}
+        assert got == {hidden.google_sku: ("skip", "not_in_catalog"), off_cat.google_sku: ("skip", "not_in_catalog"),
+                       point.google_sku: ("deactivate", "not_in_catalog")}, r.text
 
     def test_season_pass_avatar_limit_times_three(self, api, db_session, fake_v8):
         p = make_product(db_session, "g_pkg_couragepass_t1", vx=999, account_limit=1)

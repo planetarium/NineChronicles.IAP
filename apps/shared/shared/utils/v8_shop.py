@@ -19,7 +19,8 @@ V8 사양 근거(읽기만, g2-sync `src/controller/vxShop.controller.ts`·`src/
   - 판매 기간 = IAP 상품 open/close 시각 → purchaseStartDate/EndDate.
   - 계정 한도 → maxPurchasePerUser 같은 값. 캐릭터(아바타) 한도 → 한도 × AVATARS_PER_ACCOUNT(V8 은 캐릭터를 모른다).
     둘 다 있으면 더 엄한 쪽(작은 값). 하루 한도 → maxPurchasePerPeriod + purchasePeriodDays=1. 주간 한도는 비움.
-  - IAP 에서 비활성·기간 종료·V8 판매 대상 아님 → V8 isActive=false(삭제하지 않음). 무료·마일리지 상품은 올리지 않는다.
+  - IAP 에서 비활성·기간 종료·게임 상점 카탈로그 밖(app/catalog.py)·V8 판매 대상 아님 → V8 isActive=false(삭제하지 않음).
+    무료·마일리지 상품은 올리지 않는다.
 """
 import json
 from dataclasses import dataclass, field
@@ -166,6 +167,8 @@ class SourceProduct:
     weekly_limit: Optional[int] = None
     vx_price: Optional[int] = None
     image_url: Optional[str] = None
+    #: 게임 상점 카탈로그(GET /api/product — 켜진 카테고리 + 현금 카탈로그)에 실리는가(app/catalog.py)
+    listed: bool = True
 
 
 @dataclass
@@ -201,6 +204,8 @@ def sale_state(p: SourceProduct, now: datetime) -> Optional[str]:
         return "inactive"
     if p.close_at and (p.close_at if p.close_at.tzinfo else p.close_at.replace(tzinfo=timezone.utc)) <= now:
         return "closed"  # IAP intent 와 같은 경계(close <= now 면 못 산다)
+    if not p.listed:
+        return "not_in_catalog"  # 게임 상점에 안 보이는 상품(꺼진 카테고리뿐·포인트샵 전용) — intent 도 거절한다
     return None
 
 

@@ -91,13 +91,17 @@ OUT=$(sim --product g_pkg_v8e2e01 --price 299 --fake-v8 $FAKE --client-reference
 echo "$OUT" | grep -Eq '"result": ?"delivered"' && echo "$OUT" | grep -q "$OID4" && ok "참조 주문 delivered" || ng "$OUT"
 [ "$(order $OID4 | jget "['status']")" = DELIVERED ] && ok "참조 주문 DELIVERED" || ng "$(order $OID4)"
 
-echo "10) 참조값이 다른 상품의 주문 → 지급·환불 없이 needs_review"
+echo "10) 참조값이 다른 계정의 주문 → 지급·환불 없이 needs_review(보류 — 재처리 refund_held 가 환불)"
 G0=$(grants); RF0=$(curl -s $FAKE/__fake/state | jget "['refunds'].__len__()")
-R=$(intent $P01); OID5=$(echo "$R" | jget "['orderId']")
-OUT=$(sim --product g_pkg_v8e2e02 --price 199 --fake-v8 $FAKE --client-reference $OID5 --max-retry 0)
+R=$(intent $P01); OID5=$(echo "$R" | jget "['orderId']")   # 11 에서 쓸 이 계정의 대기 주문
+OTHER=$($PY -c "from eth_account import Account;print(Account.create().address)")
+TOKEN2=$($PY scripts/v8/test_token.py --key "$KEY" --verse $VERSE --account $OTHER)
+OIDX=$(curl -s -X POST $API/api/v8/intent -H "content-type: application/json" -H "x-v8-auth: $TOKEN2" \
+  -d "{\"productId\": $P01, \"agentAddress\": \"0x$(openssl rand -hex 20)\", \"avatarAddress\": \"0x$(openssl rand -hex 20)\", \"planetId\": \"$PLANET\"}" | jget "['orderId']")
+OUT=$(sim --product g_pkg_v8e2e02 --price 199 --fake-v8 $FAKE --client-reference $OIDX --max-retry 0)
 echo "$OUT" | grep -Eq '"result": ?"needs_review"' && echo "$OUT" | grep -q reference_mismatch && ok "needs_review(reference_mismatch)" || ng "$OUT"
 [ "$(grants)" = "$G0" ] && [ "$(curl -s $FAKE/__fake/state | jget "['refunds'].__len__()")" = "$RF0" ] && ok "지급·환불 없음" || ng "지급 $(grants) / 환불 기록"
-[ "$(order $OID5 | jget "['status']")" = PENDING ] && ok "참조 주문은 그대로 PENDING" || ng "$(order $OID5)"
+[ "$(curl -s $API/api/v8/orders/$OIDX -H "x-v8-auth: $TOKEN2" | jget "['status']")" = PENDING ] && ok "참조 주문(다른 계정)은 그대로 PENDING" || ng "참조 주문 상태"
 
 echo "11) 예전 본문(키 없음) → 예전 (계정·상품·시간) 대조로 지급"
 OUT=$(sim --product g_pkg_v8e2e01 --price 299 --fake-v8 $FAKE --legacy --max-retry 1); echo "$OUT" | grep -Eq '"result": ?"delivered"' && echo "$OUT" | grep -q "$OID5" && ok "예전 본문 delivered(대기 주문)" || ng "$OUT"

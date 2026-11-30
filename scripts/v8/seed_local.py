@@ -3,6 +3,7 @@
   g_pkg_v8e2e01 : 유료 1x1, USD 2.99 → VX 299, 마일리지 48, 계정 한도 없음
   g_pkg_v8e2e02 : 유료, USD 1.99 → VX 199, 계정 한도 1
   g_pkg_v8e2efree : 무료, 일 1회
+게임 상점 카탈로그(켜진 카테고리 V8E2E)에 넣는다 — intent 가 카탈로그 밖 상품을 거절한다(app/catalog.py).
 출력: JSON {sku: product_id}
 """
 import json
@@ -13,7 +14,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from shared.enums import ProductAssetUISize, ProductType, Store
-from shared.models.product import Price, Product
+from shared.models.product import Category, Price, Product, category_product_table
 from shared.utils.v8 import vx_price_from_usd
 
 
@@ -23,6 +24,11 @@ def main():
         sys.exit("로컬 시험 DB 만")
     out = {}
     with Session(create_engine(dsn)) as s:
+        cat = s.scalar(select(Category).where(Category.name == "V8E2E"))
+        if not cat:
+            cat = Category(name="V8E2E", order=1, active=True, l10n_key="V8E2E")
+            s.add(cat)
+            s.flush()
         for sku, ptype, usd, mileage, limits in [
             ("g_pkg_v8e2e01", ProductType.IAP, 2.99, 48, {}),
             ("g_pkg_v8e2e02", ProductType.IAP, 1.99, 32, {"account_limit": 1}),
@@ -38,6 +44,10 @@ def main():
                 if usd:
                     s.add(Price(product_id=p.id, store=Store.GOOGLE, currency="USD", price=usd, active=True))
                     s.add(Price(product_id=p.id, store=Store.V8, currency="VX", price=vx_price_from_usd(usd), active=True))
+            linked = s.execute(select(category_product_table.c.product_id).where(
+                category_product_table.c.category_id == cat.id, category_product_table.c.product_id == p.id)).first()
+            if not linked:
+                s.execute(category_product_table.insert().values(category_id=cat.id, product_id=p.id))
             out[sku] = p.id
         s.commit()
     print(json.dumps(out))

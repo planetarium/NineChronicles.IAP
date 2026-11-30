@@ -32,7 +32,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from shared._graphql import GQL
 from shared.enums import PackageName, PlanetID, ProductType, ReceiptStatus, Store, V8OrderStatus
-from shared.models.product import Price, Product, is_season_pass_product
+from shared.models.product import Price, Product, fixed_pass_kind, is_season_pass_product
 from shared.models.receipt import Receipt
 from shared.models.user import AvatarLevel
 from shared.models.v8 import V8Event, V8Order
@@ -52,6 +52,7 @@ from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import joinedload
 from starlette.responses import JSONResponse
 
+from app.catalog import in_cash_catalog
 from app.config import config
 from app.dependencies import session
 from app.utils import get_purchase_count, verify_token
@@ -214,6 +215,9 @@ def create_intent(
         product.close_timestamp and _aware(product.close_timestamp) <= now
     ):
         raise _error(400, "EXPIRED", "not in product opening time")
+    if not in_cash_catalog(sess, product.id):
+        # 게임 상점(GET /api/product)에 안 실리는 상품 — 꺼진 카테고리뿐이거나 포인트샵 전용(app/catalog.py)
+        raise _error(400, "NOT_IN_CATALOG", f"product {product.id} is not listed in the shop catalog")
 
     # 무료·마일리지: 결제가 없다 — 기존 /purchase/free·/mileage 본체를 store=V8 로(포탈·무인증 경로를 거치지 않는다)
     if product.product_type in (ProductType.FREE, ProductType.MILEAGE):
@@ -282,6 +286,7 @@ def create_intent(
         if used + in_flight >= limit:
             sess.commit()  # 대체 취소한 주문은 남긴다
             raise _error(400, "LIMIT", f"{kind} purchase limit reached ({used + in_flight}/{limit})")
+    _check_fixed_pass_season(sess, product, planet, avatar, in_flight)
 
     order = V8Order(verse_id=cred.verse, v8_account=cred.account, product_id=product.id, sku=product.google_sku,
                     agent_addr=agent, avatar_addr=avatar, planet_id=planet, price_vx=price_vx,
@@ -291,6 +296,36 @@ def create_intent(
     sess.refresh(order)
     logger.info(f"[V8_ORDER] {order.uuid} account={cred.account} sku={order.sku} price={price_vx}VX")
     return _order_view(sess, order)
+
+
+def _check_fixed_pass_season(sess, product: Product, planet: str, avatar: str, in_flight: int) -> None:
+    """고정 SKU 시즌패스: 아바타당 시즌당 1회(지급 경로 purchase.py `count_granted_in_season` 과 같은 쿼리) — 결제 전에 막는다.
+    시즌을 못 정하면(시즌패스 서버 조회 실패·이번 시즌 회차 행 없음) 결제 창을 열지 않는다(지급 쪽도 거절·환불이 된다)."""
+    kind = fixed_pass_kind(product.google_sku)
+    if not kind:
+        return
+    from app.fixed_pass import (  # 순환 임포트 회피
+        FIXED_PASS_LIMIT_PER_SEASON,
+        SeasonLookupError,
+        count_granted_for_avatar,
+        current_season_for_listing,
+        find_component_product,
+    )
+
+    pid = PlanetID(planet.encode())
+    try:
+        window = current_season_for_listing(kind.pass_type, pid)
+    except SeasonLookupError as e:
+        sess.commit()
+        raise _error(503, "SEASON_UNAVAILABLE", f"season lookup failed: {e}")
+    component = find_component_product(sess, product, kind, window.season_index) if window else None
+    if window is None or component is None:
+        sess.commit()
+        raise _error(400, "NOT_BUYABLE", "no current season for this pass")
+    granted = count_granted_for_avatar(sess, product, pid, avatar, window.season_index, component)
+    if granted + in_flight >= FIXED_PASS_LIMIT_PER_SEASON:
+        sess.commit()
+        raise _error(400, "LIMIT", f"season pass already purchased this season ({granted + in_flight}/{FIXED_PASS_LIMIT_PER_SEASON})")
 
 
 def _owned_order(sess, order_id: UUID, account: str) -> V8Order:
@@ -440,7 +475,8 @@ def _reference_order(sess, ref: Optional[str], verse_id: str, account: str, sku:
                      event_ts: datetime) -> tuple[Optional[V8Order], Optional[str]]:
     """참조값으로 주문을 찾는다 → (주문, 문제).
     - 참조값 없음·UUID 아님·주문 없음 → (None, None): 예전 (계정, 상품, 시간) 대조로.
-    - 주문은 있는데 계정·상품·verse 가 알림과 다름 → (None, "reference_mismatch"): 지급하지 않는다(운영 확인).
+    - 주문은 있는데 **계정**이 알림과 다름 → (None, "reference_mismatch"): 남의 주문 id — 지급하지 않는다(보류, 재처리가 환불).
+    - 같은 계정인데 상품·verse 만 다름(게임이 다른 주문 id 를 넘김) → (None, None): 예전 대조로(그 계정의 맞는 주문을 찾는다).
     - 같은 계정·상품이지만 붙일 수 없는 상태(이미 다른 판매로 지급·환불 등)이거나 대조 시간 밖 → (None, None): 예전 대조로
       (거기서도 없으면 주문 없는 결제 → 환불 — 참조값 이전과 같은 결과)."""
     if not ref:
@@ -452,15 +488,18 @@ def _reference_order(sess, ref: Optional[str], verse_id: str, account: str, sku:
     if o is None:
         logger.warning(f"[V8_WEBHOOK] clientReference has no order, falling back :: ref={ref}")
         return None, None
-    if o.v8_account != account or o.sku != sku or o.verse_id.lower() != verse_id.lower():
+    if o.v8_account != account:
         return None, "reference_mismatch"
+    if o.sku != sku or o.verse_id.lower() != verse_id.lower():
+        logger.warning(f"[V8_WEBHOOK] clientReference order is for another product/verse, falling back :: ref={ref}")
+        return None, None
     if o.status not in MATCHABLE or not _in_match_window(o, event_ts):
         logger.warning(f"[V8_WEBHOOK] clientReference order not matchable ({o.status.name}), falling back :: ref={ref}")
         return None, None
     return o, None
 
 
-def _match_order(sess, account: str, sku: str, event_ts: datetime) -> Optional[V8Order]:
+def _match_order(sess, account: str, sku: str, event_ts: datetime, verse_id: Optional[str] = None) -> Optional[V8Order]:
     """참조값 없이 알림을 주문에 붙인다(예전 방식). 플레이어가 창을 닫아 취소했거나 조회로 만료가 찍혔어도, 서명 시각 창 안에 온
     결제는 같은 주문에 붙인다(돈은 이미 나갔다). PENDING 먼저, 그다음 오래된 것."""
     window = timedelta(seconds=config.v8_order_match_seconds)
@@ -472,6 +511,7 @@ def _match_order(sess, account: str, sku: str, event_ts: datetime) -> Optional[V
             V8Order.status.in_(MATCHABLE),
             V8Order.created_at >= event_ts - window,
             V8Order.created_at <= event_ts + timedelta(seconds=60),
+            *([func.lower(V8Order.verse_id) == verse_id.lower()] if verse_id else []),
         )
         .order_by((V8Order.status != V8OrderStatus.PENDING).asc(), V8Order.created_at.asc())
         .limit(1)
@@ -596,13 +636,17 @@ def process_event(sess, body: dict) -> JSONResponse:
             return _finish(sess, event_id, "needs_review", sale_id=hold, reason=problem, clientReference=ref,
                            **({"saleId": purchase_id} if purchase_id else {}))
         if order is None:
-            order = _match_order(sess, account, sku, event_ts)
+            order = _match_order(sess, account, sku, event_ts, verse_id)
         not_before = _aware(order.created_at) if order is not None else event_ts - match_window
         pool = [x for x in sales if sale_wallet(x) == account and sale_product(x) == sku]
         if purchase_id:
             # 판매 재확인: 알림이 가리키는 판매만(같은 계정·상품의 다른 판매를 이 알림이 가져가지 않게)
             pool = [x for x in pool if str(x.get("id")) == purchase_id]
         used = _used_sale_ids(sess, verse_id, [str(x.get("id")) for x in pool])
+        if purchase_id and purchase_id in used:
+            # 이 판매는 다른 경로(재처리의 알림 미도착 지급·환불 등)가 이미 처리했다 — 늦게 온 알림. 아무것도 하지 않고 닫는다
+            logger.warning(f"[V8_WEBHOOK] sale already handled elsewhere :: event={event_id} sale={purchase_id}")
+            return _finish(sess, event_id, "sale_already_handled", saleId=purchase_id)
         cands = find_candidate_sales(pool, account=account, sku=sku, stage=stage, not_before=not_before, used_sale_ids=used)
         if not cands:
             sess.commit()
@@ -818,7 +862,8 @@ def v8_health(stale_minutes: int = 15, limit: int = 50, sess=Depends(session)):
     """경보용 조회(정기 작업이 부른다). 0 이 아니면 운영 확인:
     - 오래된 PAID(지급 중 멈춤)·REFUND_REQUESTED·FAILED(환불 대기) 주문, REFUND_FAILED, NEEDS_REVIEW 주문
     - 주문 없는 결제의 환불 실패 이벤트
-    - 참조값(clientReference)이 다른 계정·상품의 주문을 가리켜 보류한 결제 이벤트(needsReviewEvents — 재처리도 손대지 않는다)
+    - 참조값(clientReference)이 다른 계정의 주문을 가리켜 보류한 결제 이벤트(needsReviewEvents — 정기 재처리가 `refund_held` 로
+      환불하면 빠진다. 환불을 선점한 채 멈춘 것(held_refunding)도 여기 보인다)
     - 처리 안 된(processed_at NULL) 오래된 이벤트 — g2-sync 재시도(약 7.5분)가 끝났는데 남은 것
     """
     cutoff = _stale(stale_minutes)
@@ -839,7 +884,8 @@ def v8_health(stale_minutes: int = 15, limit: int = 50, sess=Depends(session)):
     # 참조값이 다른 계정·상품의 주문을 가리킨 결제 — 지급도 환불도 안 했다(사람 확인)
     ev_review = [{"eventId": e.event_id, "saleId": e.sale_id, "clientReference": (e.payload or {}).get("clientReference"),
                   "account": (e.payload or {}).get("account"), "productId": (e.payload or {}).get("productId")}
-                 for e in sess.scalars(select(V8Event).where(V8Event.order_id.is_(None), V8Event.result == "needs_review")
+                 for e in sess.scalars(select(V8Event).where(V8Event.order_id.is_(None),
+                                                             V8Event.result.in_((HELD_RESULT, HELD_REFUNDING)))
                                        .order_by(V8Event.created_at).limit(limit)).all()]
     events = sess.scalars(
         select(V8Event).where(V8Event.processed_at.is_(None), V8Event.created_at < cutoff).order_by(V8Event.created_at).limit(limit)
@@ -858,15 +904,156 @@ def _refund_orphan_event(sess, e: V8Event) -> str:
     return result
 
 
+#: 알림 미도착 지급을 시작하기까지 기다리는 시간 — g2-sync 재시도(30초×2ⁿ, maxRetry 5 ≈ 7.5분)가 끝난 뒤.
+#   그 전엔 진짜 알림이 아직 올 수 있다(와도 같은 (계정, 상품) 잠금·판매 id 유일로 한 번만 처리되지만 굳이 겹치지 않게).
+ORPHAN_DELIVER_GRACE_SECONDS = 600
+ORPHAN_DELIVER_EVENT_PREFIX = "orphan-deliver"
+HELD_RESULT = "needs_review"  # 참조값이 다른 계정의 주문을 가리켜 보류한 결제(이벤트 result, order_id 없음)
+HELD_REFUNDING = "held_refunding"  # 보류 결제 환불을 선점함(재처리) — 오래 남으면 다시 선점
+
+
+def _orphan_order(sess, verse: str, sale: dict) -> tuple[Optional[V8Order], Optional[str]]:
+    """알림이 끝내 안 온 판매에 붙일 주문 → (주문, 못 붙이는 이유). 참조값 주문이 우선(다른 계정의 주문이면 붙이지 않음).
+    참조값이 없으면 같은 verse·계정·상품의 대조 창 안 주문(PENDING·EXPIRED·CANCELED)이 **하나뿐일 때만** 붙인다 —
+    재처리는 일부러 늦게 돌아서, 후보가 둘 이상이면(그사이 새 주문을 만들고 또 결제) 엉뚱한 아바타에 붙을 수 있다 → 환불."""
+    created = _v8_dt(sale.get("createdAt"))
+    if created is None:
+        return None, "no_sale_time"
+    account, sku = sale_wallet(sale), sale_product(sale)
+    ref = sale.get("clientReference") if isinstance(sale.get("clientReference"), str) else None
+    order, problem = _reference_order(sess, ref, verse, account, sku, created)
+    if problem:
+        return None, problem
+    if order is not None:
+        return order, None
+    window = timedelta(seconds=config.v8_order_match_seconds)
+    cands = sess.scalars(
+        select(V8Order).where(
+            V8Order.v8_account == account, V8Order.sku == sku, V8Order.status.in_(MATCHABLE),
+            V8Order.created_at >= created - window, V8Order.created_at <= created + timedelta(seconds=60),
+            func.lower(V8Order.verse_id) == verse.lower(),
+        ).limit(2)
+    ).all()
+    if len(cands) > 1:
+        return None, "ambiguous_orders"
+    return (cands[0], None) if cands else (None, None)
+
+
+def _orphan_delivery_body(verse: str, sale: dict) -> dict:
+    """알림 미도착 판매를 웹훅 처리(process_event)에 태울 본문 — g2-sync 외부 전달 본문과 같은 모양(서명은 판매 재확인이 대신한다:
+    process_event 가 V8 판매 목록에서 이 판매를 다시 읽어 금액·상품·구매자·스테이지를 확인한다)."""
+    sid = str(sale.get("id"))
+    created = _v8_dt(sale.get("createdAt"))
+    ref = sale.get("clientReference") if isinstance(sale.get("clientReference"), str) else None
+    return {
+        "eventId": f"{ORPHAN_DELIVER_EVENT_PREFIX}:{verse}:{sid}", "eventType": EVENT_TYPE, "verseId": verse,
+        "account": sale_wallet(sale), "productId": sale_product(sale), "quantity": int(sale.get("quantity") or 1),
+        "stage": (sale.get("stage") or "").upper(), "timestamp": int(created.timestamp()),
+        "purchaseId": sid, "clientReference": ref, "source": "reprocess_orphan",
+    }
+
+
+def _summarize(actions: list[dict]) -> dict:
+    out: dict[str, int] = {}
+    for a in actions:
+        key = a["action"] + (f":{a['result']}" if "result" in a else "")
+        out[key] = out.get(key, 0) + 1
+    return out
+
+
 @admin_router.post("/reprocess")
-def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: int = 24, sess=Depends(session)):
+def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: int = 24, scheduled: bool = False,
+                 sess=Depends(session)):
     """남은 것을 다시 처리한다(기본 드라이런 — 할 일만 보여 준다). 어떤 단계도 지급됐을 수 있는 결제를 환불하지 않는다.
     1) 처리 안 된 오래된 이벤트 → 저장한 본문으로 process_event(멱등: PAID 이어 지급, 환불 요청 마무리). orphan 환불 이벤트는 환불 마무리
     2) REFUND_FAILED 주문·주문 없는 결제의 환불 실패 이벤트 → 판매가 이미 환불됐으면 REFUNDED, 아니면 환불 다시
     3) NEEDS_REVIEW 주문 → 영수증 tx_status 가 있으면 DELIVERED 로 닫고(VALID·마일리지 마무리), 없으면 유예 뒤 같은 uuid 재발행
        (시즌패스 상품은 사람 확인). 환불하지 않는다
-    4) 주문 없는 미환불 판매(어떤 주문·이벤트·영수증에도 안 쓰인 최근 판매, 허용 stage, 대조 시간 + 10분 유예가 지난 것) →
-       (계정, 상품) 잠금 → 다시 확인 → 이벤트로 선점 기록 → 환불. 동시 재처리가 먼저 선점했으면 건너뛴다."""
+    4) 보류한 결제(참조값이 다른 계정의 주문 — 지급 없음이 확실) → 선점한 판매 환불(`refund_held`), 판매를 안 잡은 것은 풀어
+       둔다(`release_held` — 판매는 5단계가 처리). 이벤트 결과가 바뀌어 health 에서 빠진다
+    5) 알림이 끝내 안 온 판매(어떤 주문·이벤트·영수증에도 안 쓰인 최근 판매, 허용 stage):
+       - 붙일 주문이 있으면(참조값 주문 또는 같은 verse·계정·상품·대조 창 안 PENDING/EXPIRED/CANCELED, g2-sync 재시도가 끝난 뒤)
+         `deliver_orphan` — 웹훅과 같은 process_event(판매 재확인·한도 재검사·_request_product, 거절이면 그때 환불)
+       - 없거나(참조값 없는 판매에 후보 주문이 둘 이상이면 엉뚱한 아바타 지급을 피해 `ambiguous_orders` 로) 대조 시간 + 10분 유예 뒤 `refund_orphan` — (계정, 상품) 잠금 → 다시 확인 → 이벤트로 선점 기록 → 환불
+    항목 하나가 예외로 끝나도 그 항목만 `result=error` 로 남기고 다음으로 간다(정기 실행이 한 건 때문에 통째로 멈추지 않게).
+    `scheduled=true`(워커 정기 작업): `API_V8_PAYMENT_ENABLED` 가 꺼져 있으면 아무것도 하지 않고, 이전 정기 실행이 아직 돌고
+    있으면(전용 커넥션 advisory lock) 건너뛴다 — 워커는 짧게 기다리고 끊어도 여기서 끝까지 돈다. 결과 요약은 `[V8_REPROCESS]` 로그."""
+    if scheduled and not config.v8_payment_enabled:
+        logger.info("[V8_REPROCESS] skipped: V8 payment disabled")
+        return {"dryRun": dry_run, "skipped": "payment_disabled", "actions": [], "summary": {}}
+    if not scheduled:
+        return _reprocess(sess, dry_run, stale_minutes, orphan_hours, scheduled)
+    from sqlalchemy.engine import Engine
+
+    bind = sess.get_bind()
+    conn = bind.connect() if isinstance(bind, Engine) else bind  # 운영 = 전용 커넥션, 시험 = 세션 커넥션
+    try:
+        got = conn.execute(text("SELECT pg_try_advisory_lock(hashtext(:k))"), {"k": REPROCESS_LOCK_KEY}).scalar()
+        if conn is not bind:
+            conn.commit()
+        if not got:
+            logger.info("[V8_REPROCESS] skipped: previous scheduled run still running")
+            return {"dryRun": dry_run, "skipped": "already_running", "actions": [], "summary": {}}
+        try:
+            return _reprocess(sess, dry_run, stale_minutes, orphan_hours, scheduled)
+        finally:
+            conn.execute(text("SELECT pg_advisory_unlock(hashtext(:k))"), {"k": REPROCESS_LOCK_KEY})
+            if conn is not bind:
+                conn.commit()
+    finally:
+        if conn is not bind:
+            conn.close()
+
+
+REPROCESS_LOCK_KEY = "iap:v8_reprocess_api"
+
+
+@admin_router.post("/events/{event_id}/close")
+def v8_close_event(event_id: str, reason: str, dry_run: bool = True, sess=Depends(session)):
+    """처리 안 된 이벤트를 사람이 닫는다(기본 드라이런). 재처리가 매번 503 으로 못 끝내는 이벤트 — 예: 판매가 이미 다른 경로
+    (알림 미도착 지급·환불)로 처리된 뒤 늦게 온 예전 본문 — 를 판매 상태를 확인한 뒤 닫는다. 닫으면 재처리·health
+    `unprocessedEvents` 에서 빠진다. 지급·환불이 진행 중(PAID·REFUND_REQUESTED 주문)인 이벤트는 닫지 않는다(409)."""
+    sess.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"v8evt:{event_id}"})
+    e = sess.scalar(select(V8Event).where(V8Event.event_id == event_id))
+    if e is None:
+        raise HTTPException(status_code=404, detail="event not found")
+    if e.processed_at is not None:
+        raise HTTPException(status_code=409, detail=f"already processed: {e.result}")
+    order = sess.get(V8Order, e.order_id) if e.order_id else None
+    if order is not None and order.status in (V8OrderStatus.PAID, V8OrderStatus.REFUND_REQUESTED):
+        raise HTTPException(status_code=409, detail=f"order {order.uuid} is {order.status.name} — finish it first")
+    view = {"dryRun": dry_run, "eventId": event_id, "saleId": e.sale_id,
+            "orderId": str(order.uuid) if order is not None else None, "result": f"closed_by_admin: {reason[:200]}"}
+    if dry_run:
+        sess.rollback()
+        return view
+    e.result = view["result"]
+    e.processed_at = _now()
+    sess.commit()
+    logger.warning(f"[V8_EVENT_CLOSED] event={event_id} sale={e.sale_id} :: {reason[:200]}")
+    return view
+
+
+class _Guard:
+    """항목 하나를 감싼다 — 예외면 롤백하고 그 항목만 error 로 남긴다."""
+
+    def __init__(self, sess, action: dict):
+        self.sess, self.action = sess, action
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc is None:
+            return False
+        self.sess.rollback()
+        self.action["result"] = "error"
+        self.action["error"] = type(exc).__name__
+        logger.error(f"[V8_REPROCESS] item failed :: {self.action} :: {exc!r}")
+        return True
+
+
+def _reprocess(sess, dry_run: bool, stale_minutes: int, orphan_hours: int, scheduled: bool) -> dict:
     from sqlalchemy.exc import IntegrityError, OperationalError
 
     from shared.utils.v8 import sale_stage
@@ -878,30 +1065,61 @@ def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: in
         orphan = payload.get("eventType") == ORPHAN_EVENT_TYPE
         actions.append({"action": "finish_orphan_refund" if orphan else "reprocess_event", "eventId": e.event_id})
         if not dry_run:
-            if orphan:
-                actions[-1]["result"] = _refund_orphan_event(sess, e)
-            else:
-                r = process_event(sess, payload)
-                actions[-1]["result"] = json.loads(r.body).get("result")
+            with _Guard(sess, actions[-1]):
+                if orphan:
+                    actions[-1]["result"] = _refund_orphan_event(sess, e)
+                else:
+                    r = process_event(sess, payload)
+                    actions[-1]["result"] = json.loads(r.body).get("result")
     for o in sess.scalars(select(V8Order).where(V8Order.status == V8OrderStatus.REFUND_FAILED)).all():
         actions.append({"action": "retry_refund", "orderId": str(o.uuid), "saleId": o.sale_id})
         if not dry_run:
-            result = _refund(sess, o.verse_id, o.sale_id, o.event_id or "", o.id, o.msg or "retry refund")
-            actions[-1]["result"] = result
-            if o.event_id:
-                ev = sess.scalar(select(V8Event).where(V8Event.event_id == o.event_id))
-                if ev is not None and ev.result and ev.result.endswith("refund_failed"):
-                    ev.result = ev.result[: -len("refund_failed")] + result
-                    sess.commit()
+            with _Guard(sess, actions[-1]):
+                result = _refund(sess, o.verse_id, o.sale_id, o.event_id or "", o.id, o.msg or "retry refund")
+                actions[-1]["result"] = result
+                if o.event_id:
+                    ev = sess.scalar(select(V8Event).where(V8Event.event_id == o.event_id))
+                    if ev is not None and ev.result and ev.result.endswith("refund_failed"):
+                        ev.result = ev.result[: -len("refund_failed")] + result
+                        sess.commit()
     for e in sess.scalars(_orderless_refund_failed(sess)).all():
         actions.append({"action": "retry_orderless_refund", "eventId": e.event_id, "saleId": e.sale_id})
         if not dry_run:
-            result = _refund(sess, e.verse_id, e.sale_id, e.event_id, None, "retry orderless refund")
-            actions[-1]["result"] = result
-            e.result = e.result[: -len("refund_failed")] + result
+            with _Guard(sess, actions[-1]):
+                result = _refund(sess, e.verse_id, e.sale_id, e.event_id, None, "retry orderless refund")
+                actions[-1]["result"] = result
+                e.result = e.result[: -len("refund_failed")] + result
+                sess.commit()
+    held = or_(V8Event.result == HELD_RESULT, (V8Event.result == HELD_REFUNDING) & (V8Event.updated_at < cutoff))
+    for e in sess.scalars(select(V8Event).where(V8Event.order_id.is_(None), held)).all():
+        eid, verse, sid, ev_pk = e.event_id, e.verse_id, e.sale_id, e.id
+        actions.append({"action": "refund_held" if sid else "release_held", "eventId": eid,
+                        **({"saleId": sid} if sid else {})})
+        if dry_run:
+            continue
+        with _Guard(sess, actions[-1]):
+            # 선점: 결과를 'held_refunding' 으로 바꾸는 쪽만 환불한다(동시 재처리는 rowcount 0). 환불 중 죽으면 stale_minutes 뒤
+            #   다시 선점된다(_refund 는 판매 refundedAt 이면 다시 부르지 않는다). 다른 환불 재시도 단계와 겹치지 않는 값이다
+            claimed = sess.execute(
+                V8Event.__table__.update()
+                .where(V8Event.id == ev_pk, held)
+                .values(result=HELD_REFUNDING if sid else "held_released", updated_at=_now())
+            ).rowcount
             sess.commit()
+            if not claimed:
+                actions[-1]["result"] = "skipped_concurrent"
+            elif not sid:
+                actions[-1]["result"] = "released"
+            else:
+                result = _refund(sess, verse, sid, eid, None, "held: clientReference of another account")
+                ev = sess.scalar(select(V8Event).where(V8Event.event_id == eid))
+                ev.result = f"held_{result}"
+                sess.commit()
+                actions[-1]["result"] = result
     for o in sess.scalars(select(V8Order).where(V8Order.status == V8OrderStatus.NEEDS_REVIEW)).all():
-        a = _settle_needs_review(sess, o, dry_run)
+        a = {"action": "settle_needs_review", "orderId": str(o.uuid)}
+        with _Guard(sess, a):
+            a = _settle_needs_review(sess, o, dry_run)
         if a.get("plan") or not str(a.get("result", "")).startswith(("manual", "waiting")):
             actions.append(a)
     since = _now() - timedelta(hours=orphan_hours)
@@ -920,35 +1138,61 @@ def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: in
         for x in pool:
             sid = str(x.get("id"))
             created = _v8_dt(x.get("createdAt"))
-            if sid in used or created is None or created < since or _now() - created < grace:
+            if sid in used or created is None or created < since:
+                continue
+            age = _now() - created
+            if age < timedelta(seconds=ORPHAN_DELIVER_GRACE_SECONDS):
                 continue
             account, sku = sale_wallet(x), sale_product(x)
-            actions.append({"action": "refund_orphan_sale", "verse": verse, "saleId": sid, "productId": sku, "account": account})
+            order, why = _orphan_order(sess, verse, x)
+            sess.commit()
+            if order is not None:
+                # 알림 미도착 — 주문이 남아 있으니 환불하지 않고 지급한다(웹훅과 같은 경로, 거절이면 거기서 환불)
+                actions.append({"action": "deliver_orphan", "verse": verse, "saleId": sid, "productId": sku,
+                                "account": account, "orderId": str(order.uuid)})
+                if not dry_run:
+                    with _Guard(sess, actions[-1]):
+                        try:
+                            r = process_event(sess, _orphan_delivery_body(verse, x))
+                            actions[-1]["result"] = json.loads(r.body).get("result")
+                        except OperationalError as ex:  # lock_timeout — 같은 (계정, 상품) 웹훅이 처리 중. 다음 재처리로
+                            sess.rollback()
+                            actions[-1]["result"] = "skipped_lock_timeout"
+                            logger.warning(f"[V8_ORPHAN] lock timeout sale={sid} :: {ex.orig.__class__.__name__ if ex.orig else ex}")
+                continue
+            if age < grace:
+                continue  # 붙일 주문이 아직 안 보인다 — 환불은 대조 시간 + 유예 뒤
+            actions.append({"action": "refund_orphan", "verse": verse, "saleId": sid, "productId": sku, "account": account,
+                            **({"reason": why} if why else {})})
             if dry_run:
                 continue
             ev_id = f"orphan:{verse}:{sid}"
-            try:
-                # 웹훅과 같은 (계정, 상품) 잠금 → 그 안에서 다시 확인 → 이벤트로 판매 선점(유일 제약) → 커밋(잠금 해제) → 환불
-                sess.execute(text(f"SET LOCAL lock_timeout = '{ORPHAN_LOCK_TIMEOUT}'"))
-                sess.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"v8acct:{account}:{sku}"})
-                if _used_sale_ids(sess, verse, [sid]):
+            with _Guard(sess, actions[-1]):
+                try:
+                    # 웹훅과 같은 (계정, 상품) 잠금 → 그 안에서 다시 확인 → 이벤트로 판매 선점(유일 제약) → 커밋(잠금 해제) → 환불
+                    sess.execute(text(f"SET LOCAL lock_timeout = '{ORPHAN_LOCK_TIMEOUT}'"))
+                    sess.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"v8acct:{account}:{sku}"})
+                    if _used_sale_ids(sess, verse, [sid]):
+                        sess.commit()
+                        actions[-1]["result"] = "skipped_used"
+                        continue
+                    ev = V8Event(event_id=ev_id, verse_id=verse, sale_id=sid, payload={
+                        "eventId": ev_id, "eventType": ORPHAN_EVENT_TYPE, "verseId": verse, "saleId": sid,
+                        "account": account, "productId": sku, "reason": f"orphan sale ({why or 'no order/event'})"})
+                    sess.add(ev)
                     sess.commit()
-                    actions[-1]["result"] = "skipped_used"
+                except IntegrityError:
+                    sess.rollback()
+                    actions[-1]["result"] = "skipped_concurrent"
                     continue
-                ev = V8Event(event_id=ev_id, verse_id=verse, sale_id=sid, payload={
-                    "eventId": ev_id, "eventType": ORPHAN_EVENT_TYPE, "verseId": verse, "saleId": sid,
-                    "account": account, "productId": sku, "reason": "orphan sale (no order/event)"})
-                sess.add(ev)
-                sess.commit()
-            except IntegrityError:
-                sess.rollback()
-                actions[-1]["result"] = "skipped_concurrent"
-                continue
-            except OperationalError as ex:  # lock_timeout — 같은 (계정, 상품) 웹훅이 처리 중. 이 판매만 다음 재처리로
-                sess.rollback()
-                actions[-1]["result"] = "skipped_lock_timeout"
-                logger.warning(f"[V8_ORPHAN] lock timeout sale={sid} :: {ex.orig.__class__.__name__ if ex.orig else ex}")
-                continue
-            actions[-1]["result"] = _refund(sess, verse, sid, ev_id, None, "orphan sale (no order/event)", sales)
-            _finish(sess, ev_id, f"orphan_{actions[-1]['result']}")
-    return {"dryRun": dry_run, "actions": actions}
+                except OperationalError as ex:  # lock_timeout — 같은 (계정, 상품) 웹훅이 처리 중. 이 판매만 다음 재처리로
+                    sess.rollback()
+                    actions[-1]["result"] = "skipped_lock_timeout"
+                    logger.warning(f"[V8_ORPHAN] lock timeout sale={sid} :: {ex.orig.__class__.__name__ if ex.orig else ex}")
+                    continue
+                actions[-1]["result"] = _refund(sess, verse, sid, ev_id, None, f"orphan sale ({why or 'no order/event'})", sales)
+                _finish(sess, ev_id, f"orphan_{actions[-1]['result']}")
+    summary = _summarize(actions)
+    if actions or scheduled:
+        logger.info(f"[V8_REPROCESS] dry_run={dry_run} scheduled={scheduled} summary={json.dumps(summary, sort_keys=True)}")
+    return {"dryRun": dry_run, "actions": actions, "summary": summary}
