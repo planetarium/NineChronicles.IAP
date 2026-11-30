@@ -145,6 +145,10 @@ def client(db_session, v8_config, fake_sales):
     from main import app
 
     app.dependency_overrides[app_session] = lambda: db_session
+    # 정기 재처리가 방금 돈 것으로(health 의 재처리 지연 경보는 TestScheduledReprocessHealth 가 따로 본다)
+    db_session.add(V8Event(event_id="v8:reprocess:heartbeat", verse_id="*", payload={}, result="reprocess_heartbeat",
+                           processed_at=datetime.now(timezone.utc)))
+    db_session.commit()
     try:
         with patch("app.api.purchase.send_to_worker", return_value="task-1") as send:
             c = TestClient(app)
@@ -1540,19 +1544,66 @@ class TestNotificationNeverArrived:
         assert [(a["action"], a["result"]) for a in run["actions"]] == [("refund_orphan", "refunded")], run
         assert fake_sales.refunds == [sid]
 
-    def test_scheduled_run_only_when_payment_enabled(self, client, db_session, fake_sales, admin_headers, monkeypatch):
+    def test_scheduled_run_ignores_payment_switch(self, client, db_session, fake_sales, admin_headers, monkeypatch):
+        """결제 스위치는 새 주문만 막는다 — 차단 중에도 정기 재처리(환불·알림 미도착)는 돈다. V8 미설정 배포만 건너뛴다."""
         from app.config import config
 
         p = make_product(db_session)
         fake_sales.add(p.google_sku, 299, created=datetime.now(timezone.utc) - timedelta(hours=1))
+        monkeypatch.setattr(config, "v8_webhook_secret", None)
+        r = _reprocess(client, admin_headers, dry_run=False, scheduled="true")
+        assert r["skipped"] == "not_configured" and r["actions"] == [] and fake_sales.refunds == []
+        monkeypatch.setattr(config, "v8_webhook_secret", SECRET)
         monkeypatch.setattr(config, "v8_payment_enabled", False)
         r = _reprocess(client, admin_headers, dry_run=False, scheduled="true")
-        assert r["skipped"] == "payment_disabled" and r["actions"] == [] and fake_sales.refunds == []
-        # 사람이 부르는 재처리는 스위치와 무관
-        assert [a["action"] for a in _reprocess(client, admin_headers)["actions"]] == ["refund_orphan"]
-        monkeypatch.setattr(config, "v8_payment_enabled", True)
-        r = _reprocess(client, admin_headers, dry_run=False, scheduled="true")
-        assert [(a["action"], a["result"]) for a in r["actions"]] == [("refund_orphan", "refunded")]
+        assert [(a["action"], a["result"]) for a in r["actions"]] == [("refund_orphan", "refunded")], r
+
+
+class TestScheduledReprocessHealth:
+    def _hb(self, db_session):
+        db_session.expire_all()
+        return db_session.scalar(select(V8Event).where(V8Event.event_id == "v8:reprocess:heartbeat"))
+
+    def test_last_success_and_stale_alarm(self, client, db_session, fake_sales, admin_headers):
+        old = datetime.now(timezone.utc) - timedelta(minutes=45)
+        hb = self._hb(db_session)
+        hb.processed_at = old
+        db_session.commit()
+        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
+        assert h["ok"] is False and h["reprocess"]["stale"] is True
+        assert abs((datetime.fromisoformat(h["reprocess"]["lastSuccessAt"]) - old).total_seconds()) < 1
+        # 사람이 돌린 재처리·드라이런은 정기 실행 성공으로 치지 않는다
+        _reprocess(client, admin_headers, dry_run=False)
+        _reprocess(client, admin_headers, dry_run=True, scheduled="true")
+        assert client.get("/api/admin/v8/health", headers=admin_headers).json()["reprocess"]["stale"] is True
+        # 정기 실행이 끝까지 돌면 갱신 → 경보 해제(요약도 남긴다)
+        p = make_product(db_session)
+        fake_sales.add(p.google_sku, 299, created=datetime.now(timezone.utc) - timedelta(hours=1))
+        _reprocess(client, admin_headers, dry_run=False, scheduled="true")
+        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
+        assert h["reprocess"]["stale"] is False and h["ok"] is True, h
+        assert h["reprocess"]["lastSummary"] == {"refund_orphan:refunded": 1}
+        assert client.get("/api/admin/v8/health?reprocess_stale_minutes=0", headers=admin_headers).json()["reprocess"]["stale"] is True
+
+    def test_never_ran_is_stale_only_when_configured(self, client, db_session, admin_headers, monkeypatch):
+        from app.config import config
+
+        db_session.delete(self._hb(db_session))
+        db_session.commit()
+        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
+        assert h["reprocess"] == {"lastSuccessAt": None, "lastSummary": None, "stale": True} and h["ok"] is False
+        monkeypatch.setattr(config, "v8_webhook_secret", None)
+        assert client.get("/api/admin/v8/health", headers=admin_headers).json()["reprocess"]["stale"] is False
+
+    def test_heartbeat_row_is_ignored_by_reprocess_and_alarms(self, client, db_session, admin_headers):
+        """기록 행(v8_event)이 이벤트 재처리·환불 재시도·보류·경보 목록 어디에도 안 걸린다."""
+        db_session.execute(V8Event.__table__.update().where(V8Event.event_id == "v8:reprocess:heartbeat")
+                           .values(created_at=datetime.now(timezone.utc) - timedelta(days=1)))
+        db_session.commit()
+        assert _reprocess(client, admin_headers, dry_run=False)["actions"] == []
+        _reprocess(client, admin_headers, dry_run=False, scheduled="true")
+        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
+        assert h["ok"] is True and h["unprocessedEvents"] == [] and h["needsReviewEvents"] == [], h
 
 
 class TestReprocessRobustness:

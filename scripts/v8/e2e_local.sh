@@ -25,6 +25,9 @@ trap cleanup EXIT
 
 psql -d postgres -Atc "SELECT 1 FROM pg_database WHERE datname='$DB'" | grep -q 1 || psql -d postgres -Atc "CREATE DATABASE $DB" >/dev/null
 (cd apps/shared && DATABASE_URI=$API_PG_DSN PYTHONPATH=. $PY -m alembic upgrade head > $WORK/alembic.log 2>&1) || { echo "alembic 실패"; tail -20 $WORK/alembic.log; exit 1; }
+# 이 DB 는 e2e 전용(이름에 test) — 지난 실행의 V8 주문·이벤트를 지운다(가짜 V8 서버 상태는 실행마다 새로라 남은 보류·환불 실패가
+#   재처리 대상으로 섞인다). 영수증은 둔다(매 실행 에이전트 주소가 새로라 한도에 안 걸린다)
+psql -d $DB -qAtc "DELETE FROM v8_event; DELETE FROM v8_order;" >/dev/null
 IDS=$($PY scripts/v8/seed_local.py) || exit 1
 pid() { echo "$IDS" | $PY -c "import json,sys;print(json.load(sys.stdin)['$1'])"; }
 P01=$(pid g_pkg_v8e2e01); P02=$(pid g_pkg_v8e2e02); PFREE=$(pid g_pkg_v8e2efree)
@@ -105,6 +108,31 @@ echo "$OUT" | grep -Eq '"result": ?"needs_review"' && echo "$OUT" | grep -q refe
 
 echo "11) 예전 본문(키 없음) → 예전 (계정·상품·시간) 대조로 지급"
 OUT=$(sim --product g_pkg_v8e2e01 --price 299 --fake-v8 $FAKE --legacy --max-retry 1); echo "$OUT" | grep -Eq '"result": ?"delivered"' && echo "$OUT" | grep -q "$OID5" && ok "예전 본문 delivered(대기 주문)" || ng "$OUT"
+
+ADMIN_JWT=$($PY -c "import jwt,datetime as d;n=d.datetime.now(d.timezone.utc);print(jwt.encode({'iat':n-d.timedelta(seconds=30),'exp':n+d.timedelta(minutes=10),'aud':'iap'},'local-test',algorithm='HS256'))")
+reprocess() { curl -s -X POST "$API/api/admin/v8/reprocess?$1" -H "Authorization: Bearer $ADMIN_JWT"; }
+health() { curl -s "$API/api/admin/v8/health" -H "Authorization: Bearer $ADMIN_JWT"; }
+has_action() { $PY -c "import json,sys;d=json.load(sys.stdin);sys.exit(0 if any(a.get('action')=='$1' and a.get('result','')=='$2' for a in d['actions']) else 1)"; }
+
+echo "12) 결제 알림이 끝내 안 옴(g2-sync 재시도 소진) → 정기 재처리가 남은 주문에 지급"
+G0=$(grants)
+R=$(intent $P01); OID6=$(echo "$R" | jget "['orderId']")
+psql -d $DB -qAtc "UPDATE v8_order SET created_at = now() - interval '20 minutes' WHERE uuid = '$OID6'" >/dev/null
+SID6=$(curl -s -X POST $FAKE/__fake/purchase -H "content-type: application/json" \
+  -d "{\"verseId\": \"$VERSE\", \"account\": \"$ACCOUNT\", \"productId\": \"g_pkg_v8e2e01\", \"unitPrice\": 299, \"ageSeconds\": 900}" | jget "['saleId']")
+OUT=$(reprocess "dry_run=true"); echo "$OUT" | grep -q "\"deliver_orphan\"" && echo "$OUT" | grep -q "$OID6" && [ "$(grants)" = "$G0" ] && ok "드라이런: deliver_orphan(주문 $OID6), 지급 없음" || ng "드라이런: $OUT"
+OUT12=$(reprocess "dry_run=false&scheduled=true"); echo "$OUT12" | has_action deliver_orphan delivered && ok "정기 재처리 deliver_orphan → delivered" || ng "재처리: $OUT12"
+[ "$(order $OID6 | jget "['status']")" = DELIVERED ] && [ "$(grants)" = $((G0+1)) ] && ok "주문 DELIVERED·지급 요청 +1" || ng "$(order $OID6) / 지급 $(grants)"
+
+echo "13) 그 판매의 알림이 늦게 옴 → 아무것도 안 하고 닫음(sale_already_handled)"
+G0=$(grants)
+OUT=$(sim --product g_pkg_v8e2e01 --no-purchase --purchase-id $SID6 --client-reference $OID6 --max-retry 0)
+echo "$OUT" | grep -q sale_already_handled && [ "$(grants)" = "$G0" ] && ok "sale_already_handled·지급 없음" || ng "$OUT"
+
+echo "14) 10 의 보류 결제(다른 계정 참조) → 같은 정기 재처리가 refund_held 로 환불, health 에서 빠짐"
+echo "$OUT12" | has_action refund_held refunded && ok "12 의 정기 재처리에서 refund_held → refunded" || ng "재처리: $OUT12"
+H=$(health); echo "$H" | $PY -c "import json,sys;d=json.load(sys.stdin);sys.exit(0 if not d['needsReviewEvents'] else 1)" && ok "health needsReviewEvents 비어 있음" || ng "health: $H"
+echo "$H" | $PY -c "import json,sys;d=json.load(sys.stdin);r=d['reprocess'];sys.exit(0 if r['lastSuccessAt'] and not r['stale'] else 1)" && ok "health reprocess 마지막 성공 기록·지연 경보 없음" || ng "health reprocess: $H"
 
 echo; echo "결과: 통과 $PASS / 실패 $FAIL"
 [ $FAIL = 0 ] || { echo "--- api.log"; tail -30 $WORK/api.log; exit 1; }

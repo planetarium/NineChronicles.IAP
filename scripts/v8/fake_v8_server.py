@@ -5,7 +5,9 @@ g2-sync 와 같은 모양:
   GET  /v1/vx-shop-items/sales?verseId&page&limit     → {"sales": [...]}  (최신 순)
   POST /v1/vx-shop-items/sales/{saleId}/refund         → 200 {refunded: true}  (상태 refunded, refundedAt 기록)
 시험 조작:
-  POST /__fake/purchase {verseId, account, productId, unitPrice, stage?}  → 판매 하나 추가("V8 결제 창에서 결제했다")
+  POST /__fake/purchase {verseId, account, productId, unitPrice, stage?, ageSeconds?, clientReference?}
+                                     → 판매 하나 추가("V8 결제 창에서 결제했다"), **알림은 안 보낸다**(알림 미도착 흉내).
+                                       ageSeconds 를 주면 그만큼 지난 판매로(재처리 유예 시험)
   POST /__fake/pay      {같은 값, clientReference?}  → 판매 추가 + g2-sync 처럼 서명한 결제 알림(purchaseId·clientReference 포함)을
                                      IAP 로(--webhook, 비밀은 env V8_WEBHOOK_SECRET)
                                      — 웹 개발 화면의 "가짜 결제 알림 보내기" 단추가 부른다(CORS: --cors 출처만)
@@ -30,6 +32,12 @@ STATE = {"sales": [], "refunds": [], "next": int(_t.time() * 1000) % 10**12}
 
 def _now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def _ago(seconds: int):
+    from datetime import timedelta
+
+    return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
 
 
 def _send_webhook(url: str, verse: str, account: str, product: str, stage: str, retries: int = 4,
@@ -133,12 +141,14 @@ class Handler(BaseHTTPRequestHandler):
                 sale = {
                     "id": sid, "userUid": "fake-user", "shopItemId": 1, "quantity": 1,
                     "unitPrice": int(b["unitPrice"]), "totalPrice": int(b["unitPrice"]), "status": "completed",
-                    "createdAt": _now(), "refundedAt": None, "disputeStatus": None, "disputeResolvedAt": None,
+                    "createdAt": _ago(int(b.get("ageSeconds") or 0)), "refundedAt": None, "disputeStatus": None, "disputeResolvedAt": None,
                     "stage": b.get("stage", "PROD"),
                     "item": {"id": 1, "productId": b["productId"], "name": b["productId"]},
                     "buyer": {"uid": "fake-user", "walletAddress": b["account"]},
                     "_verse": b["verseId"].lower(),
                 }
+                if b.get("clientReference") and u.path == "/__fake/purchase":
+                    sale["clientReference"] = b["clientReference"]
                 STATE["sales"].append(sale)
             if u.path == "/__fake/pay":
                 if not self.server.webhook:

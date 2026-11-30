@@ -4,8 +4,10 @@
 (reconcile_purchase_signal 과 같은 방식). 하는 일: 처리 안 된 이벤트 재처리, 환불 실패 재시도, 보류 결제 환불,
 NEEDS_REVIEW 정리, **결제 알림이 끝내 안 온 판매**(g2-sync 재시도 ≈7.5분 소진) — 주문이 남아 있으면 지급, 없으면 환불.
 
-- `API_V8_PAYMENT_ENABLED` 가 꺼진 배포에선 API 가 아무것도 하지 않고 `skipped=payment_disabled` 를 돌려준다
-  (판단은 API 설정 한 곳에서 — 워커에 같은 스위치를 두면 둘이 어긋난다).
+- V8 이 설정되지 않은 배포(웹훅 비밀·verse 없음)에선 API 가 아무것도 하지 않고 `skipped=not_configured` 를 돌려준다
+  (판단은 API 설정 한 곳에서). 결제 스위치 `API_V8_PAYMENT_ENABLED` 와는 무관하다 — 스위치는 새 주문만 막고, 차단 중에도
+  환불 재시도·알림 미도착 처리·보류 환불은 계속 돌아야 한다. 끝까지 돌면 API 가 마지막 성공 시각을 남긴다(health `reprocess`,
+  30분 넘게 없으면 경보).
 - 같은 시각 중복 실행 방지: 두 겹 — 워커는 호출 동안 전용 DB 커넥션에 `pg_try_advisory_lock`(beat·워커가 여럿이어도 한 번만
   부른다), API 는 정기 실행을 자기 전용 커넥션 잠금 안에서 돌린다(이전 실행이 돌고 있으면 `skipped=already_running`).
   커넥션이 끊기면(파드 사망) Postgres 가 잠금을 풀어 준다. 재처리 자체도 판매·이벤트 단위로 멱등이다.

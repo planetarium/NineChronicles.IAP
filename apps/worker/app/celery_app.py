@@ -62,7 +62,7 @@ beat_schedule = {
         "options": {"queue": "background_job_queue"},
     },
     # V8 VX 결제 재처리(알림 지연·미도착 지급/환불, 환불 실패 재시도, 보류 결제 환불) — API 를 부른다.
-    #   API_V8_PAYMENT_ENABLED 가 꺼진 배포에선 API 가 건너뛴다. 중복 실행은 DB 잠금이 막는다(app/tasks/v8_reprocess.py).
+    #   V8 미설정 배포에선 API 가 건너뛴다(결제 스위치와 무관). 중복 실행은 DB 잠금이 막는다(app/tasks/v8_reprocess.py).
     "v8-reprocess-every-10-minutes": {
         "task": "iap.v8_reprocess",
         "schedule": crontab(minute="*/10"),

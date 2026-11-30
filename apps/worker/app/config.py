@@ -51,7 +51,7 @@ class Settings(BaseSettings):
     purchase_signal_dry_run: bool = True
 
     # V8 VX 결제 재처리 정기 실행(iap.v8_reprocess) — IAP API 관리자 인증(백오피스 JWT, API_BACKOFFICE_JWT_SECRET 과 같은 값).
-    #   없으면 작업이 건너뛴다. 켜고 끄는 판단은 API 의 API_V8_PAYMENT_ENABLED 가 한다.
+    #   없으면 작업이 건너뛴다. 도는지 여부는 API 가 V8 설정(웹훅 비밀·verse)으로 정한다(결제 스위치와 무관).
     backoffice_jwt_secret: Optional[str] = None
     #: API 응답을 기다리는 시간 — 넘으면 API 가 계속 돌고 워커는 끝낸다(공용 큐를 오래 붙잡지 않게)
     v8_reprocess_timeout_seconds: int = 60

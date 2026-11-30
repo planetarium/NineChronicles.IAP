@@ -858,8 +858,10 @@ def _orderless_refund_failed(sess):
 
 
 @admin_router.get("/health")
-def v8_health(stale_minutes: int = 15, limit: int = 50, sess=Depends(session)):
+def v8_health(stale_minutes: int = 15, limit: int = 50, reprocess_stale_minutes: int = 30, sess=Depends(session)):
     """경보용 조회(정기 작업이 부른다). 0 이 아니면 운영 확인:
+    - 정기 재처리(워커 beat iap.v8_reprocess, 10분)가 `reprocess_stale_minutes` 넘게 끝까지 돈 적이 없음(reprocess.stale —
+      한 번도 안 돌았어도 stale). V8 이 설정된 배포(웹훅 비밀·verse)에서만 경보
     - 오래된 PAID(지급 중 멈춤)·REFUND_REQUESTED·FAILED(환불 대기) 주문, REFUND_FAILED, NEEDS_REVIEW 주문
     - 주문 없는 결제의 환불 실패 이벤트
     - 참조값(clientReference)이 다른 계정의 주문을 가리켜 보류한 결제 이벤트(needsReviewEvents — 정기 재처리가 `refund_held` 로
@@ -891,11 +893,45 @@ def v8_health(stale_minutes: int = 15, limit: int = 50, sess=Depends(session)):
         select(V8Event).where(V8Event.processed_at.is_(None), V8Event.created_at < cutoff).order_by(V8Event.created_at).limit(limit)
     ).all()
     ev = [{"eventId": e.event_id, "saleId": e.sale_id, "createdAt": e.created_at.isoformat() if e.created_at else None} for e in events]
+    hb = sess.scalar(select(V8Event).where(V8Event.event_id == HEARTBEAT_EVENT_ID))
+    last = _aware(hb.processed_at) if hb is not None and hb.processed_at else None
+    reprocess = {
+        "lastSuccessAt": last.isoformat() if last else None,
+        "lastSummary": (hb.payload or {}).get("summary") if hb is not None else None,
+        "stale": _v8_configured() and (last is None or _now() - last > timedelta(minutes=reprocess_stale_minutes)),
+    }
     return {
-        "ok": not (stuck or refund_failed or needs_review or ev_fail or ev_review or ev),
+        "ok": not (stuck or refund_failed or needs_review or ev_fail or ev_review or ev or reprocess["stale"]),
         "stuckOrders": stuck, "refundFailed": refund_failed, "refundFailedEvents": ev_fail,
         "needsReview": needs_review, "needsReviewEvents": ev_review, "unprocessedEvents": ev,
+        "reprocess": reprocess,
     }
+
+
+#: 정기 재처리 마지막 성공 기록 — 스키마 변경 없이 v8_event 한 행에 둔다(processed_at = 마지막 성공 시각, payload.summary).
+#:   sale_id·order_id 가 없고 result 가 다른 값이라 이벤트 재처리·환불 재시도·보류·판매 사용 판정 어디에도 안 걸린다.
+HEARTBEAT_EVENT_ID = "v8:reprocess:heartbeat"
+HEARTBEAT_RESULT = "reprocess_heartbeat"
+
+
+def _v8_configured() -> bool:
+    """V8 결제가 설정된 배포인가(웹훅 비밀 + verse). 결제 스위치(API_V8_PAYMENT_ENABLED)와 무관 — 스위치는 새 주문만 막는다."""
+    return bool(config.v8_webhook_secret and config.v8_verses)
+
+
+def _record_heartbeat(sess, summary: dict) -> None:
+    sess.rollback()
+    hb = sess.scalar(select(V8Event).where(V8Event.event_id == HEARTBEAT_EVENT_ID))
+    if hb is None:
+        hb = V8Event(event_id=HEARTBEAT_EVENT_ID, verse_id="*", payload={}, result=HEARTBEAT_RESULT)
+        sess.add(hb)
+    hb.payload = {"summary": summary}
+    hb.processed_at = _now()
+    try:
+        sess.commit()
+    except Exception as e:  # noqa: BLE001 — 동시 첫 기록(유일 제약) 등. 다음 실행이 다시 쓴다
+        sess.rollback()
+        logger.warning(f"[V8_REPROCESS] heartbeat write failed :: {type(e).__name__}")
 
 
 def _refund_orphan_event(sess, e: V8Event) -> str:
@@ -976,11 +1012,13 @@ def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: in
          `deliver_orphan` — 웹훅과 같은 process_event(판매 재확인·한도 재검사·_request_product, 거절이면 그때 환불)
        - 없거나(참조값 없는 판매에 후보 주문이 둘 이상이면 엉뚱한 아바타 지급을 피해 `ambiguous_orders` 로) 대조 시간 + 10분 유예 뒤 `refund_orphan` — (계정, 상품) 잠금 → 다시 확인 → 이벤트로 선점 기록 → 환불
     항목 하나가 예외로 끝나도 그 항목만 `result=error` 로 남기고 다음으로 간다(정기 실행이 한 건 때문에 통째로 멈추지 않게).
-    `scheduled=true`(워커 정기 작업): `API_V8_PAYMENT_ENABLED` 가 꺼져 있으면 아무것도 하지 않고, 이전 정기 실행이 아직 돌고
+    `scheduled=true`(워커 정기 작업): V8 이 설정돼 있으면(웹훅 비밀·verse) 결제 스위치(API_V8_PAYMENT_ENABLED — 새 주문만 막는다)와
+    무관하게 돈다(차단 중에도 환불 재시도·알림 미도착 처리·보류 환불이 쌓이지 않게). 끝까지 돌면 마지막 성공 시각을 남긴다(health
+    `reprocess`). 이전 정기 실행이 아직 돌고
     있으면(전용 커넥션 advisory lock) 건너뛴다 — 워커는 짧게 기다리고 끊어도 여기서 끝까지 돈다. 결과 요약은 `[V8_REPROCESS]` 로그."""
-    if scheduled and not config.v8_payment_enabled:
-        logger.info("[V8_REPROCESS] skipped: V8 payment disabled")
-        return {"dryRun": dry_run, "skipped": "payment_disabled", "actions": [], "summary": {}}
+    if scheduled and not _v8_configured():
+        logger.info("[V8_REPROCESS] skipped: V8 not configured (webhook secret / verses)")
+        return {"dryRun": dry_run, "skipped": "not_configured", "actions": [], "summary": {}}
     if not scheduled:
         return _reprocess(sess, dry_run, stale_minutes, orphan_hours, scheduled)
     from sqlalchemy.engine import Engine
@@ -995,7 +1033,10 @@ def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: in
             logger.info("[V8_REPROCESS] skipped: previous scheduled run still running")
             return {"dryRun": dry_run, "skipped": "already_running", "actions": [], "summary": {}}
         try:
-            return _reprocess(sess, dry_run, stale_minutes, orphan_hours, scheduled)
+            out = _reprocess(sess, dry_run, stale_minutes, orphan_hours, scheduled)
+            if not dry_run:
+                _record_heartbeat(sess, out["summary"])
+            return out
         finally:
             conn.execute(text("SELECT pg_advisory_unlock(hashtext(:k))"), {"k": REPROCESS_LOCK_KEY})
             if conn is not bind:
