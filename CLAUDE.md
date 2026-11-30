@@ -79,6 +79,9 @@ Nine Chronicles 인앱결제(IAP) 백엔드. 스토어 영수증을 검증하고
 - `GET /api/v8/orders/{id}` · `POST /api/v8/orders/{id}/cancel` — 같은 토큰 계정만
 - 가격: `Price(store=V8, currency='VX')` = round(USD×100) — `POST /api/admin/prices/v8/sync?dry_run=` 로 맞춘다(가격 CSV 임포트에 store=V8 행도 가능). WEB(스트라이프) 금액 대조·지출 금액 합산은 VX 행을 뺀다
 - 설정: `API_V8_PAYMENT_ENABLED`(긴급 차단, 기본 false)·`API_V8_VERSES`·`API_V8_WEBHOOK_SECRET`·`API_V8_API_BASE`·`API_V8_OWNER_TOKEN`·`API_V8_ALLOWED_STAGES`(메인넷 PROD, 인터널 PROD·PREVIEW)·`API_V8_CORS_ORIGINS`
+- 이중 발행 방지: V8 영수증은 지급 부작용 직전 `data.v8PublishAttemptAt` 커밋 → 재시도에서 표시가 있으면 재발행·환불 없음(120초 안 503 `delivery_in_progress`, 뒤엔 주문 `NEEDS_REVIEW`). 워커는 nonce 잠금 뒤 영수증 행 `FOR UPDATE` 재확인으로 같은 uuid tx 하나만
+- 환불: 호출 전 `REFUND_REQUESTED` 커밋, 재시도는 판매 `refundedAt` 으로 정산. 판매 조회는 100개씩 `not_before`(서명 시각 − 대조 창 − 60초)까지
+- 운영(관리자 인증): `GET /api/admin/v8/health`(경보 — 멈춘 PAID·환불 실패·NEEDS_REVIEW·처리 안 된 이벤트), `POST /api/admin/v8/reprocess?dry_run=true`(기본 드라이런 — 이벤트 재처리·재환불·주문 없는 미환불 판매 환불, NEEDS_REVIEW 는 보고만). g2-sync 쪽 소진(maxRetry 5 ≈ 7.5분)분은 우리 DB 에 본문이 있으면 reprocess, 없으면 g2-sync `manualRetryClaim → redeliverForPurchase` 재전달(V8 팀)
 - 로컬 끝까지 시험(가짜 V8 서버·외부 전달 흉내·지급 큐 대역, 실제 결제·tx 없음): `bash scripts/v8/e2e_local.sh`
 
 ### 기타
@@ -99,7 +102,7 @@ Nine Chronicles 인앱결제(IAP) 백엔드. 스토어 영수증을 검증하고
 1. `Receipt.product_id` → `Product` 로드 (`selectinload(fav_list, fungible_item_list)`)
 2. lib9c 모델로 `FungibleAssetValue` / `FungibleItemValue` 변환
 3. `grant_items` 액션 + unsigned TX 작성
-4. **Nonce 결정**: DB `max(nonce)` vs 헤드리스 `next_nonce` 비교해서 동시성 처리
+4. **Nonce 결정**: DB `max(nonce)` vs 헤드리스 `next_nonce` 비교해서 동시성 처리. 행성 자문 잠금 뒤 영수증 행을 `FOR UPDATE` 로 다시 읽어 같은 uuid 의 동시 처리기가 이미 tx 를 만들었으면 재사용(스테이징만)/종료
 5. KMS 키로 서명
 6. 헤드리스 GraphQL로 TX staging
 7. `Receipt.tx_id` · `tx_status=STAGED` 저장

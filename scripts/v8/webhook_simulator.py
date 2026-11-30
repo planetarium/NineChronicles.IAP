@@ -4,7 +4,7 @@
 g2-sync `externalTrigger.service.ts` 와 같은 것:
   본문 {eventId, eventType:"vx_shop.purchase", verseId, account(체크섬), productId, quantity, stage, timestamp}
   머리글 X-V8-Event-Id, X-V8-Timestamp, X-V8-Signature = hex(HMAC-SHA256(secret, f"{ts}.{rawBody}"))
-  2xx 가 아니면 재시도(운영 30초×2ⁿ 최대 1시간 — 여기선 --base 초로 줄임), maxRetry 넘으면 EXHAUSTED.
+  2xx 가 아니면 재시도(운영 30초×2ⁿ, maxRetry 기본 5 → 약 7.5분 — 여기선 --base 초로 줄임), maxRetry 넘으면 EXHAUSTED.
   재시도마다 같은 eventId, 서명은 새 시각으로.
 
 비밀은 환경 변수(기본 V8_WEBHOOK_SECRET)에서만 읽고 출력하지 않는다.

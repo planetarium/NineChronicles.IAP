@@ -3,7 +3,8 @@
 V8 사양 근거(읽기만, g2-sync a5fcaa5b):
   - 게임 토큰: `auth.service.ts` `createSignedToken` — `{msg, signature}`, msg = base64url(JSON {verse, account, sub, follow, exp}),
     signature = 서명 키의 EIP-191 `signMessage(msg)`. 게임 URL `?auth=` 에는 base64(JSON {msg, signature}).
-  - 외부 전달: `externalTrigger.service.ts` — 본문 {eventId, eventType, verseId, account(체크섬), productId, quantity, stage, timestamp},
+  - 외부 전달: `externalTrigger.service.ts` — 2xx 아니면 30초×2ⁿ 재시도, `maxRetry` 기본 5(약 7.5분 안에 끝남 — 그 뒤는 EXHAUSTED,
+    운영 복구는 IAP `POST /api/admin/v8/reprocess` 또는 g2-sync 운영자 재전송). 본문 {eventId, eventType, verseId, account(체크섬), productId, quantity, stage, timestamp},
     머리글 X-V8-Event-Id·X-V8-Timestamp·X-V8-Signature = hex(HMAC-SHA256(secret, f"{ts}.{rawBody}")).
   - 판매 조회 `GET /v1/vx-shop-items/sales?verseId&page&limit`(verse 소유자 토큰), 환불 `POST /v1/vx-shop-items/sales/{saleId}/refund`
     (rb `apps/admin/src/client/vxshop.client.ts` 와 같은 호출).
@@ -114,18 +115,22 @@ def verify_webhook_signature(secret: str, ts: str, signature: str, raw_body: byt
 
 
 class V8SalesClient(Protocol):
-    def list_sales(self, verse_id: str) -> list[dict]: ...
+    def list_sales(self, verse_id: str, not_before: Optional[datetime] = None) -> list[dict]: ...
+
+    def get_sale(self, verse_id: str, sale_id: str) -> Optional[dict]: ...
 
     def refund_sale(self, verse_id: str, sale_id: str) -> tuple[bool, str]: ...
 
 
 class HttpV8SalesClient:
-    """V8 meme-api(verse 소유자 토큰). 시험·로컬은 `api_base` 를 가짜 서버로 바꾼다(scripts/v8_fake_server.py)."""
+    """V8 meme-api(verse 소유자 토큰). 시험·로컬은 `api_base` 를 가짜 서버로 바꾼다(scripts/v8/fake_v8_server.py).
 
-    PAGE_LIMIT = 50
-    # 최근 200건 — 결제 알림은 결제 직후(재시도도 최대 1시간 안)에 오므로 그 이상 거슬러 갈 일이 없다.
-    #   이 호출은 DB 잠금·트랜잭션 밖에서 한 번만 한다(app/api/v8.py) — 느린 V8 응답이 커넥션을 붙잡지 않게.
-    MAX_PAGES = 4
+    판매 목록은 최신 순. 이 호출은 DB 잠금·트랜잭션 밖에서 웹훅당 한 번 한다(app/api/v8.py) — 느린 V8 응답이 커넥션을 붙잡지 않게.
+    """
+
+    PAGE_LIMIT = 100
+    #: 안전 상한(최근 5,000건). 보통은 not_before 보다 오래된 판매가 나오는 첫 페이지에서 멈춘다.
+    MAX_PAGES = 50
 
     def __init__(self, api_base: str, token: Optional[str], timeout: float = 5.0):
         self.api_base = api_base.rstrip("/")
@@ -138,8 +143,7 @@ class HttpV8SalesClient:
             h["Authorization"] = f"Bearer {self.token}"
         return h
 
-    def list_sales(self, verse_id: str) -> list[dict]:
-        out: list[dict] = []
+    def _pages(self, verse_id: str):
         for page in range(1, self.MAX_PAGES + 1):
             resp = requests.get(
                 f"{self.api_base}/v1/vx-shop-items/sales",
@@ -150,10 +154,29 @@ class HttpV8SalesClient:
             resp.raise_for_status()
             body = resp.json()
             sales = body.get("sales", []) if isinstance(body, dict) else body
-            out.extend(sales)
+            yield sales
             if len(sales) < self.PAGE_LIMIT:
+                return
+
+    def list_sales(self, verse_id: str, not_before: Optional[datetime] = None) -> list[dict]:
+        """not_before 보다 오래된 판매가 나오는 페이지까지(그 페이지는 포함). not_before 가 없으면 첫 페이지만."""
+        out: list[dict] = []
+        for sales in self._pages(verse_id):
+            out.extend(sales)
+            if not_before is None:
+                break
+            oldest = min((d for d in (_parse_dt(x.get("createdAt")) for x in sales) if d), default=None)
+            if oldest is None or oldest < not_before:
                 break
         return out
+
+    def get_sale(self, verse_id: str, sale_id: str) -> Optional[dict]:
+        """단건 확인(목록 앞쪽에 없을 때) — 상한까지 페이지를 넘겨 찾는다."""
+        for sales in self._pages(verse_id):
+            for x in sales:
+                if str(x.get("id")) == str(sale_id):
+                    return x
+        return None
 
     def refund_sale(self, verse_id: str, sale_id: str) -> tuple[bool, str]:
         try:

@@ -484,8 +484,11 @@ class V8OrderStatus(IntEnum):
     - **10: `DELIVERED`** 영수증 VALID — 지급 메시지 발행(무료·마일리지 상품은 생성 즉시)
     - **20: `CANCELED`** 같은 (V8 계정, 상품)의 새 주문으로 대체됨
     - **30: `EXPIRED`** 결제 대조 시간(30분)이 지남
+    - **40: `NEEDS_REVIEW`** 지급 메시지 발행을 시도한 뒤 결과가 확정되지 않은 채 멈췄다(발행됐는지 모름) —
+      다시 발행하지도 환불하지도 않고 운영 확인(`GET /api/admin/v8/health`)으로 넘긴다
+    - **90: `REFUND_REQUESTED`** 지급 거절 → V8 환불을 부르기 직전 커밋한 상태. 재처리는 V8 판매의 `refundedAt` 으로 판정한다
     - **91: `FAILED`** 지급 거절(한도·기간·레벨·금액 불일치 등) — 환불 결과는 아래 둘
-    - **92: `REFUNDED`** 지급 거절 뒤 V8 환불 API 성공
+    - **92: `REFUNDED`** 지급 거절 뒤 V8 환불 API 성공(또는 판매가 이미 환불됨)
     - **93: `REFUND_FAILED`** 지급 거절 뒤 V8 환불 실패(운영 확인 필요)
     """
 
@@ -494,6 +497,8 @@ class V8OrderStatus(IntEnum):
     DELIVERED = 10
     CANCELED = 20
     EXPIRED = 30
+    NEEDS_REVIEW = 40
+    REFUND_REQUESTED = 90
     FAILED = 91
     REFUNDED = 92
     REFUND_FAILED = 93

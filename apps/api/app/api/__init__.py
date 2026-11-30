@@ -31,6 +31,7 @@ __all__ = [
 
 for view in __all__:
     router.include_router(view.router)
+router.include_router(v8.admin_router)  # /api/admin/v8/* (관리자 인증)
 
 
 @router.get("/balance/{planet}")

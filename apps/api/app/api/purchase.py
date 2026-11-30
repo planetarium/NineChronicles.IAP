@@ -416,6 +416,41 @@ class V8Delivery:
     sales: list
 
 
+class V8DeliveryInProgress(Exception):
+    """V8 영수증의 지급 메시지 발행을 최근에 시도했다(다른 시도가 진행 중일 수 있다) — 일시 오류로 다룬다(웹훅 503)."""
+
+
+class V8NeedsReview(Exception):
+    """V8 영수증의 지급 메시지 발행을 시도한 뒤 확정 없이 멈췄다 — 다시 발행하지도 환불하지도 않는다(운영 확인)."""
+
+
+#: 발행 표시 뒤 이 시간 안이면 "진행 중"(503 → V8 재시도), 넘으면 운영 확인. g2-sync timeoutMs(10초)·재시도 간격(30초~)보다 길게.
+V8_PUBLISH_GRACE_SECONDS = 120
+V8_PUBLISH_MARK = "v8PublishAttemptAt"
+
+
+def _mark_v8_publish(sess, receipt: Receipt) -> None:
+    """지급 부작용(지급 메시지 발행·시즌패스 지급) 직전 표시를 커밋한다. 상태는 지급 전(VALIDATION_REQUEST)으로 남긴다 —
+    이 뒤에 실패하면 재시도는 '발행됐는지 모름'으로 보고 다시 발행하지 않는다(같은 영수증 uuid 이중 발행 방지)."""
+    keep = receipt.status
+    receipt.status = ReceiptStatus.VALIDATION_REQUEST
+    receipt.data = {**(receipt.data or {}), V8_PUBLISH_MARK: int(datetime.now(timezone.utc).timestamp())}
+    sess.add(receipt)
+    sess.commit()
+    receipt.status = keep
+
+
+def _clear_v8_publish_mark(sess, receipt: Receipt) -> None:
+    """발행 호출 자체가 예외로 끝났다(브로커에 안 들어갔다) — 표시를 지워 재시도가 같은 영수증으로 이어 가게 한다.
+    혹시 들어갔더라도 워커가 영수증 행 잠금으로 같은 uuid 의 두 번째 메시지를 멈춘다(send_product_task)."""
+    sess.rollback()  # 메모리의 상태 복원(위 keep)을 버리고 DB 값(VALIDATION_REQUEST+표시)으로
+    data = dict(receipt.data or {})
+    data.pop(V8_PUBLISH_MARK, None)
+    receipt.data = data
+    sess.add(receipt)
+    sess.commit()
+
+
 @router.post("/request", response_model=ReceiptDetailSchema)
 def request_product(
     receipt_data: ReceiptSchema,
@@ -522,9 +557,15 @@ def _request_product(
         ReceiptStatus.INIT,
         ReceiptStatus.VALIDATION_REQUEST,
     ):
-        # V8 웹훅 재시도: 앞 시도가 지급 메시지 발행 전(또는 발행 중) 일시 오류로 멈춘 영수증. "미지급"으로 단정해
-        #   환불하지 않는다(발행이 실제로 됐다면 지급·환불이 동시에 일어난다) — 같은 영수증으로 검증·지급을 다시 한다.
-        #   같은 영수증 uuid 로 다시 발행돼도 워커는 영수증의 tx 를 재사용한다(send_product_task.create_tx).
+        marked = (prev_receipt.data or {}).get(V8_PUBLISH_MARK)
+        if marked:
+            # 발행을 시도한 뒤 멈춘 영수증 — 발행됐는지 모른다. 다시 발행하지도(이중 지급) 환불하지도(지급+환불) 않는다.
+            age = datetime.now(timezone.utc).timestamp() - float(marked)
+            if age < V8_PUBLISH_GRACE_SECONDS:
+                raise V8DeliveryInProgress(f"receipt {prev_receipt.uuid} publish attempted {int(age)}s ago")
+            logger.error(f"[V8_NEEDS_REVIEW] receipt {prev_receipt.uuid} publish attempted {int(age)}s ago, unconfirmed")
+            raise V8NeedsReview(f"receipt {prev_receipt.uuid} publish attempted but unconfirmed")
+        # 발행 전에 멈춘 게 확실한 영수증(표시 없음) — 같은 영수증으로 검증·지급을 이어 간다.
         logger.warning(f"[V8_RESUME] resuming receipt {prev_receipt.uuid} status={prev_receipt.status.name}")
         resume_receipt = prev_receipt
     elif prev_receipt:
@@ -1130,6 +1171,8 @@ def _request_product(
             for x in reward_product.fav_list
         ])
         season_pass_type = "".join([x for x in body if x.isalpha()])
+        if is_v8:
+            _mark_v8_publish(sess, receipt)
         try:
             resp = requests.post(
                 f"{season_pass_host}/api/user/upgrade",
@@ -1214,7 +1257,14 @@ def _request_product(
         }
 
         send_product_message = SendProductMessage(uuid=str(receipt.uuid))
-        task_id = send_to_worker("iap.send_product", send_product_message.model_dump())
+        if is_v8:
+            _mark_v8_publish(sess, receipt)
+        try:
+            task_id = send_to_worker("iap.send_product", send_product_message.model_dump())
+        except Exception:
+            if is_v8:
+                _clear_v8_publish_mark(sess, receipt)
+            raise
         logging.debug(
             f"Task for product {receipt.uuid} sent to Celery worker with task_id: {task_id}"
         )
