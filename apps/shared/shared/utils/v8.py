@@ -220,7 +220,8 @@ def sale_client_reference(sale: dict) -> Optional[str]:
     최상위 칸이 생기면 그것을 먼저 쓴다. 문자열이 아니면 None."""
     ref = sale.get("clientReference")
     if not isinstance(ref, str):
-        payload = (sale.get("externalDelivery") or {}).get("requestPayload") or {}
+        delivery = sale.get("externalDelivery")
+        payload = delivery.get("requestPayload") if isinstance(delivery, dict) else None
         ref = payload.get("clientReference") if isinstance(payload, dict) else None
     return ref if isinstance(ref, str) and ref else None
 

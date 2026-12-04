@@ -216,6 +216,8 @@ class TestUnits:
         assert sale_client_reference({"externalDelivery": {"requestPayload": {"clientReference": 5}}}) is None
         assert sale_client_reference({"externalDelivery": None}) is None
         assert sale_client_reference({}) is None
+        assert sale_client_reference({"externalDelivery": "oops"}) is None
+        assert sale_client_reference({"externalDelivery": {"requestPayload": "oops"}}) is None
 
     def test_token_ok_and_rejections(self):
         tok = game_token()
@@ -1578,6 +1580,28 @@ class TestNotificationNeverArrived:
         db_session.expire_all()
         assert db_session.scalar(select(V8Order).where(V8Order.uuid == first)).sale_id == sid
         assert db_session.scalar(select(V8Order).where(V8Order.uuid == second)).sale_id is None
+
+    def test_sales_listing_failure_does_not_refresh_heartbeat(self, client, db_session, fake_sales, admin_headers):
+        """🔴(12/4 리뷰) V8 판매 조회가 실패한 정기 실행은 성공으로 기록하지 않는다 — 토큰 만료·V8 장애 동안 health 가
+        초록으로 남아 알림 미도착 판매가 지급도 환불도 경보도 없이 24시간 뒤 스캔에서 빠지던 것."""
+        p = make_product(db_session)
+        fake_sales.add(p.google_sku, 299, created=datetime.now(timezone.utc) - timedelta(hours=1))
+        old = datetime.now(timezone.utc) - timedelta(hours=2)
+        hb = db_session.scalar(select(V8Event).where(V8Event.event_id == "v8:reprocess:heartbeat"))
+        if hb is None:
+            hb = V8Event(event_id="v8:reprocess:heartbeat", verse_id="*", payload={}, result="reprocess_heartbeat")
+            db_session.add(hb)
+        hb.processed_at = old
+        db_session.commit()
+        fake_sales.fail_list = True
+        r = _reprocess(client, admin_headers, dry_run=False, scheduled="true")
+        assert r["summary"].get("list_sales_failed") == 1, r
+        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
+        assert h["reprocess"]["stale"] is True and h["ok"] is False, h
+        fake_sales.fail_list = False
+        _reprocess(client, admin_headers, dry_run=False, scheduled="true")
+        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
+        assert h["reprocess"]["stale"] is False, h
 
     def test_scheduled_run_ignores_payment_switch(self, client, db_session, fake_sales, admin_headers, monkeypatch):
         """결제 스위치는 새 주문만 막는다 — 차단 중에도 정기 재처리(환불·알림 미도착)는 돈다. V8 미설정 배포만 건너뛴다."""

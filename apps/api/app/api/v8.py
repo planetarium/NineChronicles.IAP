@@ -1036,7 +1036,12 @@ def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: in
         try:
             out = _reprocess(sess, dry_run, stale_minutes, orphan_hours, scheduled)
             if not dry_run:
-                _record_heartbeat(sess, out["summary"])
+                if any(k.startswith("list_sales_failed") for k in out["summary"]):
+                    # V8 판매 조회가 실패한 실행은 성공으로 치지 않는다 — 알림 미도착 스캔도 못 했으므로(토큰 만료·V8 장애)
+                    # heartbeat 를 갱신하지 않아 reprocess_stale_minutes 뒤 health 가 ok=false 가 되게 한다.
+                    logger.error(f"[V8_REPROCESS] sales listing failed; heartbeat not updated :: {out['summary']}")
+                else:
+                    _record_heartbeat(sess, out["summary"])
             return out
         finally:
             conn.execute(text("SELECT pg_advisory_unlock(hashtext(:k))"), {"k": REPROCESS_LOCK_KEY})
