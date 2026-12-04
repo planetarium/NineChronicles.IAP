@@ -118,6 +118,28 @@ class WebPurchaseSchema(BaseSchema):
         return data
 
 
+class V8PurchaseSchema(BaseSchema):
+    """V8(VX) 판매 재조회 결과 — `WebPurchaseSchema` 의 자리. 영수증 data 에 합쳐 남긴다(결제 수단 구분: currency='VX')."""
+
+    orderId: str  # v8:<verseId>:<saleId>
+    saleId: str
+    productId: int  # IAP Product.id
+    sku: str  # V8 productId = google_sku
+    purchaseDate: datetime
+    amount: int  # VX 정수(단가 × 수량, 수량은 1 만 허용)
+    currency: str = "VX"
+    status: str
+    stage: Optional[str] = None
+    verseId: str
+    v8Account: str
+
+    @property
+    def json_data(self) -> dict:
+        data = self.model_dump()
+        data["purchaseDate"] = data["purchaseDate"].timestamp()
+        return data
+
+
 @dataclass
 class FreeReceiptSchema:
     sku: str
@@ -161,6 +183,9 @@ class SimpleReceiptSchema:
                 self.store = Store.GOOGLE
             elif "WebPayment" in self.data.get("Store", ""):
                 self.store = Store.WEB
+            elif "V8Payment" in self.data.get("Store", ""):
+                # V8 VX 결제 — 웹훅 처리(app/api/v8.py)가 만드는 봉투. store 는 보통 명시로 들어온다(V8/V8_TEST).
+                self.store = Store.V8
             elif "OneStore" in self.data.get("Store", ""):
                 # 봉투 문자열이 상용/검증 환경 동일이라 여기서 둘을 구분할 수 없다. 그래서
                 # ONESTORE 하나뿐이고, 환경 분리는 배포별 credential 로 한다(enums.py 참조).
@@ -175,8 +200,8 @@ class SimpleReceiptSchema:
             self.order = json.loads(self.payload["json"])
         elif self.store in (Store.APPLE, Store.APPLE_TEST):
             pass
-        elif self.store in (Store.WEB, Store.WEB_TEST):
-            # Web payment data is already in the correct format
+        elif self.store in (Store.WEB, Store.WEB_TEST, Store.V8, Store.V8_TEST):
+            # Web/V8 payment data is already in the correct format
             pass
         elif self.store == Store.TEST:
             # No further action

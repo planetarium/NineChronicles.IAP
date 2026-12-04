@@ -118,6 +118,18 @@ def favicon():
     return "iap/frontend/build/favicon.png"
 
 
+# V8(Verse8) 게임 iframe 출처 CORS — 설정한 정확한 출처만(기본 비어 있음 = 미들웨어 없음, 기존과 같음)
+if config.v8_cors_origins:
+    from fastapi.middleware.cors import CORSMiddleware
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=config.v8_cors_origins,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["content-type", "x-v8-auth", "x-iap-packagename"],
+        allow_credentials=False,
+    )
+
 app.include_router(api.router)
 
 if __name__ == "__main__":

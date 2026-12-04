@@ -91,6 +91,15 @@ def get_order_data(
             purchased_at = datetime.fromtimestamp(purchase_time, tz=timezone.utc)
         else:
             purchased_at = datetime.now(timezone.utc)
+    elif receipt_data.store in (Store.V8, Store.V8_TEST):
+        # V8 웹훅 처리(app/api/v8.py)가 만든 봉투: orderId = v8:<verseId>:<saleId>, productId = IAP Product.id
+        order_id = receipt_data.data.get("orderId")
+        product_id = receipt_data.data.get("productId")
+        purchase_time = receipt_data.data.get("purchaseTime")
+        if isinstance(purchase_time, (int, float)):
+            purchased_at = datetime.fromtimestamp(purchase_time, tz=timezone.utc)
+        else:
+            purchased_at = datetime.now(timezone.utc)
     else:
         raise ValueError(f"{receipt_data.store.name} is unsupported store.")
 

@@ -50,6 +50,12 @@ class Settings(BaseSettings):
     # True면 확인·기록·알림만 하고 결제를 완결시키지 않는다.
     purchase_signal_dry_run: bool = True
 
+    # V8 VX 결제 재처리 정기 실행(iap.v8_reprocess) — IAP API 관리자 인증(백오피스 JWT, API_BACKOFFICE_JWT_SECRET 과 같은 값).
+    #   없으면 작업이 건너뛴다. 도는지 여부는 API 가 V8 설정(웹훅 비밀·verse)으로 정한다(결제 스위치와 무관).
+    backoffice_jwt_secret: Optional[str] = None
+    #: API 응답을 기다리는 시간 — 넘으면 API 가 계속 돌고 워커는 끝낸다(공용 큐를 오래 붙잡지 않게)
+    v8_reprocess_timeout_seconds: int = 60
+
     @property
     def converted_gql_url_map(self) -> dict[PlanetID, str]:
         return {PlanetID(k.encode()): v for k, v in self.gql_url_map.items()}
