@@ -42,6 +42,7 @@ from shared.utils.v8 import (
     V8AuthError,
     _parse_dt as _v8_dt,
     find_candidate_sales,
+    sale_client_reference,
     sale_is_completed,
     sale_product,
     sale_wallet,
@@ -956,7 +957,7 @@ def _orphan_order(sess, verse: str, sale: dict) -> tuple[Optional[V8Order], Opti
     if created is None:
         return None, "no_sale_time"
     account, sku = sale_wallet(sale), sale_product(sale)
-    ref = sale.get("clientReference") if isinstance(sale.get("clientReference"), str) else None
+    ref = sale_client_reference(sale)
     order, problem = _reference_order(sess, ref, verse, account, sku, created)
     if problem:
         return None, problem
@@ -980,7 +981,7 @@ def _orphan_delivery_body(verse: str, sale: dict) -> dict:
     process_event 가 V8 판매 목록에서 이 판매를 다시 읽어 금액·상품·구매자·스테이지를 확인한다)."""
     sid = str(sale.get("id"))
     created = _v8_dt(sale.get("createdAt"))
-    ref = sale.get("clientReference") if isinstance(sale.get("clientReference"), str) else None
+    ref = sale_client_reference(sale)
     return {
         "eventId": f"{ORPHAN_DELIVER_EVENT_PREFIX}:{verse}:{sid}", "eventType": EVENT_TYPE, "verseId": verse,
         "account": sale_wallet(sale), "productId": sale_product(sale), "quantity": int(sale.get("quantity") or 1),

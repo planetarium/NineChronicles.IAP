@@ -66,6 +66,12 @@ class FakeSales:
             "item": {"id": 1, "productId": sku, "name": sku},
             "buyer": {"uid": "u1", "walletAddress": account or PLAYER.address},
         })
+        if kw.get("client_reference"):
+            # V8 판매 조회 API 는 clientReference 를 최상위가 아니라 외부 전달 기록(알림 본문) 안에 담아 준다
+            self.sales[-1]["externalDelivery"] = {
+                "status": "failed", "attemptCount": 5,
+                "requestPayload": {"purchaseId": int(sid), "clientReference": kw["client_reference"]},
+            }
         return sid
 
     def list_sales(self, verse_id, not_before=None):
@@ -201,6 +207,16 @@ def intent(client, product, token=None, **over):
 
 
 class TestUnits:
+    def test_sale_client_reference(self):
+        from shared.utils.v8 import sale_client_reference
+
+        assert sale_client_reference({"externalDelivery": {"requestPayload": {"clientReference": "abc"}}}) == "abc"
+        assert sale_client_reference({"clientReference": "top", "externalDelivery": {"requestPayload": {"clientReference": "x"}}}) == "top"
+        assert sale_client_reference({"externalDelivery": {"requestPayload": {"clientReference": None}}}) is None
+        assert sale_client_reference({"externalDelivery": {"requestPayload": {"clientReference": 5}}}) is None
+        assert sale_client_reference({"externalDelivery": None}) is None
+        assert sale_client_reference({}) is None
+
     def test_token_ok_and_rejections(self):
         tok = game_token()
         cred = verify_game_token(tok, SIGNER.address, [VERSE])
@@ -1543,6 +1559,25 @@ class TestNotificationNeverArrived:
         run = _reprocess(client, admin_headers, dry_run=False)
         assert [(a["action"], a["result"]) for a in run["actions"]] == [("refund_orphan", "refunded")], run
         assert fake_sales.refunds == [sid]
+
+    def test_reference_in_external_delivery_picks_the_order(self, client, db_session, fake_sales, admin_headers):
+        """판매의 참조값은 `externalDelivery.requestPayload.clientReference` 에 있다 — 같은 계정·상품 주문이 둘이어도
+        (참조값 없으면 ambiguous_orders → 환불) 참조값 주문에 지급한다. 리뷰(Karl, 12/4)."""
+        p = make_product(db_session)
+        first = intent(client, p).json()["orderId"]
+        client.post(f"/api/v8/orders/{first}/cancel", headers={"X-V8-Auth": game_token()})
+        second = intent(client, p).json()["orderId"]
+        _age_order(db_session, first, 20)
+        _age_order(db_session, second, 19)
+        sid = fake_sales.add(p.google_sku, 299, created=datetime.now(timezone.utc) - timedelta(minutes=15),
+                             client_reference=first)
+        dry = _reprocess(client, admin_headers)
+        assert [(a["action"], a["saleId"], a["orderId"]) for a in dry["actions"]] == [("deliver_orphan", sid, first)], dry
+        run = _reprocess(client, admin_headers, dry_run=False)
+        assert [(a["action"], a["result"]) for a in run["actions"]] == [("deliver_orphan", "delivered")], run
+        db_session.expire_all()
+        assert db_session.scalar(select(V8Order).where(V8Order.uuid == first)).sale_id == sid
+        assert db_session.scalar(select(V8Order).where(V8Order.uuid == second)).sale_id is None
 
     def test_scheduled_run_ignores_payment_switch(self, client, db_session, fake_sales, admin_headers, monkeypatch):
         """결제 스위치는 새 주문만 막는다 — 차단 중에도 정기 재처리(환불·알림 미도착)는 돈다. V8 미설정 배포만 건너뛴다."""
