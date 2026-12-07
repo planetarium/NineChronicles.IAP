@@ -243,6 +243,13 @@ def generate_redeem_jwt(service_id: str) -> str:
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
+def find_mileage(sess, agent_addr: str) -> Optional[Mileage]:
+    """Mileage 행을 읽기만 한다(없으면 None). 조회 API 용 — 행을 만들지 않는다."""
+    return sess.scalar(
+        select(Mileage).where(Mileage.agent_addr == format_addr(agent_addr))
+    )
+
+
 def get_mileage(sess, agent_addr: str) -> Mileage:
     """
     Read or create Mileage instance from DB.

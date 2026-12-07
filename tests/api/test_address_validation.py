@@ -607,6 +607,9 @@ def test_redeem_stores_normalized_address(redeem_api, monkeypatch):
     from shared.schemas.redeem import RedeemRequestSchema
 
     monkeypatch.setattr(redeem_api, "generate_redeem_jwt", lambda _sid: "redeem-token")
+    # 코드 소진 전 아바타 소유 확인은 test_security_hardening.py 가 본다.
+    monkeypatch.setattr(redeem_api, "verify_avatar_owner_of", lambda *_a: None)
+    monkeypatch.setitem(redeem_api.config.gql_url_map, "0x000000000000", "http://localhost/graphql")
     monkeypatch.setattr(
         redeem_api.requests,
         "post",
