@@ -33,6 +33,7 @@ from shared.schemas.receipt import (
     ReceiptSchema,
     SimpleReceiptSchema,
 )
+from shared.utils.address import format_addr, is_valid_address, short_addr
 from shared.utils.apple import get_jwt
 from shared.validator.apple import validate_apple
 from shared.validator.common import get_order_data
@@ -79,6 +80,80 @@ def raise_error(sess, receipt: Receipt, e: Exception):
     sess.commit()
     logger.error(f"[{receipt.uuid}] :: {e}")
     raise e
+
+
+def reject_malformed_address(sess, receipt: Receipt) -> None:
+    """agent/avatar 주소가 `0x`+16진 40자가 아니면 영수증을 INVALID 로 닫고 거절한다.
+
+    지급·마일리지 처리 **전에** 부른다. 2026-12-07 가짜 주소·주입 문자열(`0x2222…") { level }`,
+    `0xx'y`)로 구매 API 를 두드린 일이 있었다. 형식이 틀린 주소로는 지급 tx 가 성공할 수 없어서,
+    통과시키면 마일리지만 차감되거나 실패 tx 만 쌓인다. 영수증은 감사 흔적으로 남긴다(값은 그대로).
+    """
+    bad = [
+        name
+        for name, value in (
+            ("agent_addr", receipt.agent_addr),
+            ("avatar_addr", receipt.avatar_addr),
+        )
+        if not is_valid_address(value)
+    ]
+    if not bad:
+        return
+    receipt.status = ReceiptStatus.INVALID
+    receipt.msg = f"Invalid address format: {', '.join(bad)}"
+    logger.warning(
+        f"[INVALID_ADDRESS] {receipt.uuid} :: agent={short_addr(receipt.agent_addr)} "
+        f"avatar={short_addr(receipt.avatar_addr)}"
+    )
+    raise_error(sess, receipt, ValueError(receipt.msg))
+
+
+# 헤드리스 GraphQL 질의. 주소는 문자열에 끼우지 않고 variables 로 넘긴다 — 예전엔 f-string 으로
+#   조립해서 avatar 에 `") { … }` 를 넣으면 질의 모양을 바꿀 수 있었다.
+AVATAR_LEVEL_QUERY = (
+    "query($avatarAddress: Address!) "
+    "{ stateQuery { avatar(avatarAddress: $avatarAddress) { level } } }"
+)
+AVATAR_OWNER_QUERY = (
+    "query($avatarAddress: Address!) "
+    "{ stateQuery { avatar(avatarAddress: $avatarAddress) { agentAddress } } }"
+)
+
+
+def verify_avatar_owner(receipt: Receipt) -> Optional[str]:
+    """아바타가 체인에 있고 `receipt.agent_addr` 소유인지 헤드리스에 묻는다.
+
+    None 이면 확인됨. 아니면 거절 사유를 돌려준다 — **노드 조회가 실패해도 거절 사유다**
+    (확인 못 한 채 되돌릴 수 없는 차감을 하지 않는다). 없는 아바타면 헤드리스는
+    `data.stateQuery.avatar = null` 과 errors 를 준다(2026-12-07 odin 실측).
+    """
+    resp = None
+    try:
+        gql_url = config.converted_gql_url_map[receipt.planet_id]
+        gql = GQL(gql_url, jwt_secret=config.headless_jwt_secret)
+        resp = requests.post(
+            gql_url,
+            json={
+                "query": AVATAR_OWNER_QUERY,
+                "variables": {"avatarAddress": receipt.avatar_addr},
+            },
+            headers={"Authorization": f"Bearer {gql.create_token()}"},
+            timeout=5,
+        )
+    except Exception as e:  # noqa: BLE001 — 어떤 실패든 "확인 못 함"이다
+        return f"Avatar lookup failed :: {type(e).__name__}"
+    if resp.status_code != 200:
+        return f"Avatar lookup failed :: status={resp.status_code}"
+    try:
+        avatar = resp.json()["data"]["stateQuery"]["avatar"]
+    except (ValueError, KeyError, TypeError):
+        return "Avatar lookup failed :: malformed response"
+    if avatar is None:
+        return "Avatar not found on chain"
+    owner = avatar.get("agentAddress") if isinstance(avatar, dict) else None
+    if not owner or owner.lower() != receipt.agent_addr.lower():
+        return "Avatar is not owned by agent"
+    return None
 
 
 # 시즌패스 `/api/user/upgrade` 가 InvalidUpgradeRequestError 로 거절할 때의 문구. 이 예외는
@@ -164,6 +239,20 @@ def save_purchase_signal(
         )
         return
 
+    # 이 신호의 주소가 배치에서 그대로 지급 대상이 된다. 형식이 틀린 주소는 기록하지 않는다
+    #   (빈 값은 위 docstring 대로 기록한다 — 배치가 알림만 띄운다).
+    bad = [
+        x
+        for x in (agent_address, avatar_address)
+        if x and not is_valid_address(format_addr(x))
+    ]
+    if bad:
+        logger.warning(
+            "[PURCHASE_LOG] 주소 형식이 틀린 결제 신호는 기록하지 않는다: "
+            f"agent={short_addr(agent_address)} avatar={short_addr(avatar_address)}"
+        )
+        return
+
     sess.add(
         PurchaseSignal(
             purchase_token=purchase_token,
@@ -235,12 +324,14 @@ def check_required_level(sess, receipt: Receipt, product: Product) -> Receipt:
             gql_url = config.converted_gql_url_map[receipt.planet_id]
 
             gql = GQL(gql_url, jwt_secret=config.headless_jwt_secret)
-            query = f"""{{ stateQuery {{ avatar (avatarAddress: "{receipt.avatar_addr}") {{ level}} }} }}"""
             resp = None
             try:
                 resp = requests.post(
                     gql_url,
-                    json={"query": query},
+                    json={
+                        "query": AVATAR_LEVEL_QUERY,
+                        "variables": {"avatarAddress": receipt.avatar_addr},
+                    },
                     headers={"Authorization": f"Bearer {gql.create_token()}"},
                     timeout=1,
                 )
@@ -600,6 +691,9 @@ def request_product(
     sess.add(receipt)
     sess.commit()
     sess.refresh(receipt)
+
+    # 스토어 검증(= Google 일반 상품 ack) 전에 끊는다 — 확정 안 된 결제는 스토어가 자동환불한다.
+    reject_malformed_address(sess, receipt)
 
     if receipt_data.store not in (Store.APPLE, Store.APPLE_TEST, Store.WEB, Store.WEB_TEST) and not product:
         receipt.status = ReceiptStatus.INVALID
@@ -1181,6 +1275,7 @@ def free_product(
     sess.refresh(receipt)
 
     # Validation
+    reject_malformed_address(sess, receipt)
     if not product:
         receipt.status = ReceiptStatus.INVALID
         receipt.msg = f"Product {receipt_data.sku} not exists or inactive"
@@ -1303,6 +1398,7 @@ def mileage_product(
     sess.refresh(receipt)
 
     # Validation
+    reject_malformed_address(sess, receipt)
     if not product:
         receipt.status = ReceiptStatus.INVALID
         receipt.msg = f"Product {receipt_data.sku} not exists or inactive"
@@ -1330,6 +1426,19 @@ def mileage_product(
     ):
         receipt.status = ReceiptStatus.TIME_LIMIT
         raise_error(sess, receipt, ValueError(f"Not in product opening time"))
+
+    # 마일리지 차감은 되돌릴 수 없다. 지급 대상 아바타가 체인에 있고 이 agent 소유인지
+    #   먼저 확인한다 — 없는 아바타로 사면 차감만 되고 지급 tx 는 FailedLoadStateException 으로
+    #   실패한다(2026-12-07 receipt 3008441). 노드 조회가 실패해도 차감하지 않는다.
+    owner_error = verify_avatar_owner(receipt)
+    if owner_error:
+        receipt.status = ReceiptStatus.INVALID
+        receipt.msg = owner_error
+        logger.warning(
+            f"[MILEAGE_AVATAR_REJECTED] {receipt.uuid} :: {owner_error} :: "
+            f"agent={receipt.agent_addr} avatar={receipt.avatar_addr}"
+        )
+        raise_error(sess, receipt, ValueError(owner_error))
 
     # Fetch and validate mileage
     target_mileage = get_mileage(sess, receipt_data.agentAddress)
