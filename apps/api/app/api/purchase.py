@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 import requests
 import structlog
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from shared._graphql import create_headless_token
 from shared.consts import PROD_STAGES
 from shared.enums import (
@@ -60,6 +60,7 @@ from app.fixed_pass import (
     fetch_season_for_purchase,
     find_component_product,
 )
+from app.requester_auth import check_requester
 from app.utils import (
     create_season_pass_jwt,
     get_mileage,
@@ -105,6 +106,20 @@ def reject_malformed_address(sess, receipt: Receipt) -> None:
     raise_error(sess, receipt, ValueError(receipt.msg))
 
 
+# 테스트 스토어. 운영에서는 결제가 아니다 — WEB_TEST 는 Stripe **테스트 키**로 검증하므로
+#   테스트 모드 결제(실돈 없음)만으로 VALID 가 될 수 있다(2026-12-07 점검).
+TEST_STORES = (Store.TEST, Store.APPLE_TEST, Store.GOOGLE_TEST, Store.WEB_TEST)
+
+
+def reject_test_store_on_prod(sess, receipt: Receipt) -> None:
+    """운영(PROD_STAGES)에서 `*_TEST` 스토어 영수증을 스토어 검증 **전에** INVALID 로 닫는다."""
+    if config.stage not in PROD_STAGES or receipt.store not in TEST_STORES:
+        return
+    receipt.status = ReceiptStatus.INVALID
+    receipt.msg = f"{receipt.store.name} store is not allowed on {config.stage}"
+    raise_error(sess, receipt, ValueError(receipt.msg))
+
+
 # 헤드리스 GraphQL 질의. 주소는 문자열에 끼우지 않고 variables 로 넘긴다 — 예전엔 f-string 으로
 #   조립해서 avatar 에 `") { … }` 를 넣으면 질의 모양을 바꿀 수 있었다.
 AVATAR_LEVEL_QUERY = (
@@ -118,7 +133,14 @@ AVATAR_OWNER_QUERY = (
 
 
 def verify_avatar_owner(receipt: Receipt) -> Optional[str]:
-    """아바타가 체인에 있고 `receipt.agent_addr` 소유인지 헤드리스에 묻는다.
+    """`verify_avatar_owner_of` 를 영수증의 플래닛·agent·avatar 로 부른다."""
+    return verify_avatar_owner_of(
+        receipt.planet_id, receipt.agent_addr, receipt.avatar_addr
+    )
+
+
+def verify_avatar_owner_of(planet_id, agent_addr: str, avatar_addr: str) -> Optional[str]:
+    """아바타가 체인에 있고 `agent_addr` 소유인지 헤드리스에 묻는다.
 
     None 이면 확인됨. 아니면 거절 사유를 돌려준다 — **노드 조회가 실패해도 거절 사유다**
     (확인 못 한 채 되돌릴 수 없는 차감을 하지 않는다). 없는 아바타면 헤드리스는
@@ -126,14 +148,14 @@ def verify_avatar_owner(receipt: Receipt) -> Optional[str]:
     """
     resp = None
     try:
-        gql_url = config.converted_gql_url_map[receipt.planet_id]
+        gql_url = config.converted_gql_url_map[planet_id]
         # `GQL(...)` 생성자는 스키마 introspection(timeout 없음)을 한다 — 토큰만 직접 만든다.
         token = create_headless_token(config.headless_jwt_secret)
         resp = requests.post(
             gql_url,
             json={
                 "query": AVATAR_OWNER_QUERY,
-                "variables": {"avatarAddress": receipt.avatar_addr},
+                "variables": {"avatarAddress": avatar_addr},
             },
             headers={"Authorization": f"Bearer {token}"},
             timeout=5,
@@ -149,7 +171,7 @@ def verify_avatar_owner(receipt: Receipt) -> Optional[str]:
     if avatar is None:
         return "Avatar not found on chain"
     owner = avatar.get("agentAddress") if isinstance(avatar, dict) else None
-    if not owner or owner.lower() != receipt.agent_addr.lower():
+    if not owner or owner.lower() != agent_addr.lower():
         return "Avatar is not owned by agent"
     return None
 
@@ -275,6 +297,7 @@ def log_request_product(
     product_id: str,
     order_id: Optional[str] = "",
     data: Optional[str] = "",
+    authorization: Annotated[Optional[str], Header()] = None,
     sess=Depends(session),
 ):
     """
@@ -291,6 +314,24 @@ def log_request_product(
 
     # 기록 실패가 클라이언트의 구매 흐름을 막아서는 안 된다: 로깅 엔드포인트다.
     if data == PURCHASE_SUCCESS_STAGE and order_id and product_id:
+        # 이 신호의 agent/avatar 가 배치에서 지급 대상이 된다. 설정을 켜면 요청자 증명이 있을 때만
+        #   기록한다 — 응답은 그대로 200(로깅 엔드포인트라 구매 흐름을 막지 않는다).
+        try:
+            check_requester(
+                authorization,
+                agent_address,
+                enforce=config.require_requester_auth_for_purchase_signal,
+                endpoint="GET /purchase/log",
+            )
+        except HTTPException:
+            logger.warning(
+                "[PURCHASE_LOG] 요청자 증명이 없어 결제 신호를 기록하지 않는다: "
+                f"order={order_id!r} sku={product_id!r} agent={short_addr(agent_address)}"
+            )
+            return JSONResponse(
+                status_code=200,
+                content=f"Order {order_id} for product {product_id} logged.",
+            )
         try:
             save_purchase_signal(
                 sess, planet_id, agent_address, avatar_address, product_id, order_id
@@ -697,6 +738,7 @@ def request_product(
 
     # 스토어 검증(= Google 일반 상품 ack) 전에 끊는다 — 확정 안 된 결제는 스토어가 자동환불한다.
     reject_malformed_address(sess, receipt)
+    reject_test_store_on_prod(sess, receipt)
 
     if receipt_data.store not in (Store.APPLE, Store.APPLE_TEST, Store.WEB, Store.WEB_TEST) and not product:
         receipt.status = ReceiptStatus.INVALID
@@ -759,12 +801,7 @@ def request_product(
         success, msg, purchase = validate_google(
             config.google_credential, receipt.package_name, order_id, product_id, token
         )
-        # FIXME: google API result may not include productId.
-        #  Can we get productId always?
-        # if purchase.productId != product.google_sku:
-        #     receipt.status = ReceiptStatus.INVALID
-        #     raise_error(sess, receipt, ValueError(
-        #         f"Invalid Product ID: Given {product.google_sku} is not identical to found from receipt: {purchase.productId}"))
+        # 응답 productId 와 요청 SKU 대조는 validate_google 이 한다(응답에 있을 때).
         if success:
             # 시즌패스는 지급(시즌패스 API) 결과를 본 뒤에 ack 한다 — 아래 시즌패스 분기와
             #   commit 뒤 블록. 여기서 ack 하면 지급이 막힌 결제(구매제한·중복 구매 등)의
@@ -915,6 +952,10 @@ def request_product(
             db_product=product
         )
 
+        if success and config.stage in PROD_STAGES and not purchase.livemode:
+            # 운영은 실결제만. 운영 키로 조회하면 원래 livemode 결제만 나오지만, 키 설정 사고에도
+            #   테스트 모드 결제가 지급으로 새지 않게 한 번 더 막는다.
+            success, msg = False, "payment is not livemode"
         if success:
             # 영수증 데이터 업데이트
             data = receipt_data.data.copy()
@@ -1231,6 +1272,7 @@ def free_product(
     x_iap_packagename: Annotated[
         PackageName | None, Header()
     ] = PackageName.NINE_CHRONICLES_M,
+    authorization: Annotated[Optional[str], Header()] = None,
     sess=Depends(session),
 ):
     """
@@ -1247,6 +1289,14 @@ def free_product(
     """
     if not receipt_data.planetId:
         raise ReceiptNotFoundException("", "")
+
+    # 요청자가 이 agent 의 주인인지(app/requester_auth.py). 설정을 켜면 영수증을 만들기 전에 거절한다.
+    check_requester(
+        authorization,
+        receipt_data.agentAddress,
+        enforce=config.require_requester_auth_for_purchase,
+        endpoint="POST /purchase/free",
+    )
 
     product = sess.scalar(
         select(Product)
@@ -1366,6 +1416,7 @@ def mileage_product(
     x_iap_packagename: Annotated[
         PackageName | None, Header()
     ] = PackageName.NINE_CHRONICLES_M,
+    authorization: Annotated[Optional[str], Header()] = None,
     sess=Depends(session),
 ):
     """
@@ -1382,6 +1433,14 @@ def mileage_product(
     """
     if not receipt_data.planetId:
         raise ReceiptNotFoundException("", "")
+
+    # 요청자가 이 agent 의 주인인지(app/requester_auth.py). 설정을 켜면 영수증을 만들기 전에 거절한다.
+    check_requester(
+        authorization,
+        receipt_data.agentAddress,
+        enforce=config.require_requester_auth_for_purchase,
+        endpoint="POST /purchase/mileage",
+    )
 
     product = sess.scalar(
         select(Product)
@@ -1515,6 +1574,7 @@ def purchase_history(
     limit: int = 10,
     epoch: Optional[datetime] = None,
     product_id: Optional[int] = None,
+    authorization: Annotated[Optional[str], Header()] = None,
     sess=Depends(session),
 ):
     """
@@ -1527,6 +1587,17 @@ def purchase_history(
     :param product_id: Optional. If product_id provided, search only this product's purchase history.
     :return: receipt detail list.
     """
+    # 무인증 조회라 남의 구매 이력을 훑는 데 쓰였다(2026-12-07). 주소 형식이 틀리면 DB 전에 거절하고,
+    #   설정을 켜면 본인(또는 서비스)만 조회한다. 영수증은 `0x`+소문자로 저장돼 있어 같은 값으로 찾는다.
+    agent_addr = format_addr(agent_addr)
+    if not is_valid_address(agent_addr):
+        raise ValueError("Invalid address format: agent_addr")
+    check_requester(
+        authorization,
+        agent_addr,
+        enforce=config.require_requester_auth_for_lookup,
+        endpoint="GET /purchase/history",
+    )
     q = (
         select(Receipt)
         .join(Receipt.product)  # Receipt -> Product

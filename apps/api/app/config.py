@@ -95,6 +95,21 @@ class Settings(BaseSettings):
     #   **같은 값**(같은 Slack 채널)을 넣는다.
     iap_alert_webhook_url: Optional[str] = None
 
+    # 요청자 증명 강제 여부(app/requester_auth.py). **기본은 꺼짐** — 꺼져 있으면 토큰을 검증해
+    #   로그만 남기고 거절하지 않는다(클라이언트가 토큰을 붙이기 전까지 기존 동작 그대로).
+    #   켜면 증명이 없으면 401, agent 가 아닌 키로 서명했으면 403.
+    #   - purchase: POST /purchase/free·/purchase/mileage·/redeem-codes/redeem
+    #   - purchase_signal: GET /purchase/log 의 결제 신호 기록(응답은 늘 200, 증명 없으면 기록만 안 한다).
+    #     이 신호는 /request 가 안 온 결제를 배치가 메우는 근거라, 구버전 클라이언트가 남아 있는 동안
+    #     켜면 그 결제는 스토어 자동환불로만 끝난다 — 그래서 따로 켠다.
+    #   - lookup: GET /mileage·/purchase/history
+    require_requester_auth_for_purchase: bool = False
+    require_requester_auth_for_purchase_signal: bool = False
+    require_requester_auth_for_lookup: bool = False
+
+    # /docs·/redoc·/openapi.json 노출. None 이면 운영(PROD_STAGES)은 끄고 그 밖은 켠다.
+    expose_api_docs: Optional[bool] = None
+
     @property
     def converted_gql_url_map(self) -> dict[PlanetID, str]:
         return {PlanetID(k.encode()): v for k, v in self.gql_url_map.items()}
