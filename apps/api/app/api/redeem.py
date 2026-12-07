@@ -13,6 +13,7 @@ from shared.schemas.redeem import (
     RedeemRequestSchema,
     RedeemResponseSchema,
 )
+from shared.utils.address import format_addr, is_valid_address, short_addr
 from sqlalchemy import or_, select
 from sqlalchemy.orm import joinedload
 
@@ -46,6 +47,26 @@ def redeem_code(
             raise HTTPException(
                 status_code=403,
                 detail=f"Service ID '{request.service_id}' is not allowed. Only '9C' service is allowed for redeem."
+            )
+
+        # 주소 형식 검증 — 외부 API 를 부르면 코드가 소진되므로 그 전에 끊는다.
+        #   형식이 틀린 주소로는 지급 tx 가 성공할 수 없다(2026-12-07 가짜 주소 시도).
+        bad = [
+            name
+            for name, value in (
+                ("agent_address", request.agent_address),
+                ("avatar_address", request.avatar_address),
+            )
+            if not (value and is_valid_address(format_addr(value)))
+        ]
+        if bad:
+            logger.warning(
+                f"[INVALID_ADDRESS] redeem :: agent={short_addr(request.agent_address)} "
+                f"avatar={short_addr(request.avatar_address)}"
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid address format: {', '.join(bad)}",
             )
 
         # serviceId 기반으로 JWT 토큰 생성
@@ -127,8 +148,9 @@ def redeem_code(
                     "product_code": redeem_response.product_code,
                     "target_user_id": request.target_user_id,
                 },
-                agent_addr=request.agent_address.lower(),
-                avatar_addr=request.avatar_address.lower(),
+                # 위 형식 검증과 같은 값(`format_addr`: `0x` + 소문자)으로 저장한다.
+                agent_addr=format_addr(request.agent_address),
+                avatar_addr=format_addr(request.avatar_address),
                 order_id=order_id,
                 purchased_at=datetime.now(timezone.utc),
                 product_id=product.id,
