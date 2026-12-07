@@ -94,8 +94,9 @@ def run(engine=None) -> dict:
 
 
 def _attention(summary: Optional[dict]) -> bool:
-    """사람이 볼 만한 결과(환불 실패·선점 경합 외 실패)가 있으면 경고 수준으로 남긴다."""
-    return any(("failed" in k or "error" in k or "needs_review" in k) for k in (summary or {}))
+    """사람이 볼 만한 결과(환불 실패·선점 경합 외 실패, 다른 곳으로 전달된 판매)가 있으면 경고 수준으로 남긴다."""
+    return any(("failed" in k or "error" in k or "needs_review" in k or "delivered_elsewhere" in k)
+               for k in (summary or {}))
 
 
 @app.task(

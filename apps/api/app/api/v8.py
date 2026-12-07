@@ -13,10 +13,14 @@ V8(Verse8) VX 결제 연동 — 9c 웹 게임(V8 iframe)의 모바일 상점.
 
 V8 알림 본문에는 9c 아바타가 없다 → 결제 전에 주문으로 묶는다. 알림을 주문에 붙이는 방법은 둘:
   - 본문에 `clientReference`(게임이 결제 창에 넘긴 우리 주문 id — g2-sync·verse8-vibe 참조값 PR)가 있으면 그 주문으로.
-    계정·상품·verse 가 알림과 다르면 지급·환불하지 않고 이벤트를 needs_review 로 남긴다(운영 확인, 참조 주문은 그대로).
+    그 주문의 **계정**이 알림과 다르면(남의 주문 id) 지급하지 않고 이벤트를 needs_review 로 보류한다(참조 주문은 그대로) —
+    지급이 없었음이 확실하므로 다음 정기 재처리가 유예 없이 그 판매를 환불한다(refund_held). 같은 계정인데 상품·verse 만
+    다르거나 붙일 수 없는 상태면 아래 예전 대조로 간다.
   - 없으면(참조값 이전 알림·참조값 없이 연 결제 창) 예전대로 (V8 계정, 상품, 시간). 같은 (계정, 상품)의 대기 주문은
     1개(스트라이프와 같은 규칙)라 보통 후보가 하나다.
-판매는 V8 판매 조회로 재확인한다. 본문에 `purchaseId`(V8 판매 id)가 있으면 그 판매만 후보로 본다(없으면 후보 중 가장 오래된 것).
+판매는 V8 판매 조회로 재확인한다. 본문에 `purchaseId`(V8 판매 id)가 있으면 그 판매만 후보로 본다(없으면 후보 중 가장 오래된 것 —
+주문을 못 찾았을 때는 알림 시각 + SALE_AFTER_EVENT_TOLERANCE_SECONDS 안에 생긴 판매만).
+알림이 끝내 안 온 판매는 정기 재처리(워커 beat, 10분)가 주문에 지급하거나 환불한다 — `v8_reprocess` 참고.
 """
 import json
 import re
@@ -446,6 +450,8 @@ def _finish(sess, event_id: str, result: str, order_pk: Optional[int] = None, sa
 
 
 MATCHABLE = (V8OrderStatus.PENDING, V8OrderStatus.CANCELED, V8OrderStatus.EXPIRED)
+#: 예전 본문(purchaseId 없음)이 주문 없이 판매를 고를 때, 알림 시각보다 이만큼 넘게 뒤에 생긴 판매는 붙이지 않는다(시계 차 여유).
+SALE_AFTER_EVENT_TOLERANCE_SECONDS = 120
 
 
 def _client_reference(body: dict) -> Optional[str]:
@@ -649,6 +655,17 @@ def process_event(sess, body: dict) -> JSONResponse:
             logger.warning(f"[V8_WEBHOOK] sale already handled elsewhere :: event={event_id} sale={purchase_id}")
             return _finish(sess, event_id, "sale_already_handled", saleId=purchase_id)
         cands = find_candidate_sales(pool, account=account, sku=sku, stage=stage, not_before=not_before, used_sale_ids=used)
+        if cands and order is None and not purchase_id:
+            # 예전 본문(purchaseId 없음)이 주문도 못 찾았다. 본문 timestamp 는 g2-sync 가 판매와 같은 트랜잭션에서 찍으므로
+            # 그보다 한참 뒤에 생긴 판매는 이 알림의 판매일 수 없다(이 알림의 판매는 이미 다른 경로로 처리돼 목록에서 빠졌고,
+            # 남은 것은 같은 계정·상품의 나중 결제). 붙이면 그 결제를 '주문 없는 결제'로 환불해 버린다 → 붙이지 않고 미룬다
+            # (503 — 재처리가 다시 보고, 남으면 health unprocessedEvents → 운영 확인·/events/{id}/close).
+            latest = event_ts + timedelta(seconds=SALE_AFTER_EVENT_TOLERANCE_SECONDS)
+            if _v8_dt(cands[0].get("createdAt")) > latest:
+                logger.warning(f"[V8_WEBHOOK] old-body event has only later sales, not attaching :: event={event_id} "
+                               f"sale={cands[0].get('id')}")
+                sess.commit()
+                return JSONResponse(status_code=503, content={"result": "sale_after_event"})
         if not cands:
             sess.commit()
             return JSONResponse(status_code=503, content={"result": "sale_not_visible", **({"orderId": str(order.uuid)} if order else {})})
@@ -868,6 +885,9 @@ def v8_health(stale_minutes: int = 15, limit: int = 50, reprocess_stale_minutes:
     - 참조값(clientReference)이 다른 계정의 주문을 가리켜 보류한 결제 이벤트(needsReviewEvents — 정기 재처리가 `refund_held` 로
       환불하면 빠진다. 환불을 선점한 채 멈춘 것(held_refunding)도 여기 보인다)
     - 처리 안 된(processed_at NULL) 오래된 이벤트 — g2-sync 재시도(약 7.5분)가 끝났는데 남은 것
+    - deliveredElsewhere: 마지막 정기 재처리에서, V8 이 알림 전달에 성공(2xx)했다는데 이 IAP 엔 그 알림·주문·영수증이 없어
+      자동 지급·환불을 건너뛴 판매. 정상 구성(verse 하나에 IAP 하나)에선 나올 수 없다 — 같은 verse 를 받는 다른 IAP 배포나
+      DB 되돌림을 확인한다. 판매가 스캔 범위(orphan_hours)에 있는 동안 남는다
     """
     cutoff = _stale(stale_minutes)
 
@@ -884,7 +904,8 @@ def v8_health(stale_minutes: int = 15, limit: int = 50, reprocess_stale_minutes:
     needs_review = orders((V8OrderStatus.NEEDS_REVIEW,), old_only=False)
     ev_fail = [{"eventId": e.event_id, "saleId": e.sale_id, "result": e.result}
                for e in sess.scalars(_orderless_refund_failed(sess).limit(limit)).all()]
-    # 참조값이 다른 계정·상품의 주문을 가리킨 결제 — 지급도 환불도 안 했다(사람 확인)
+    # 참조값이 다른 계정의 주문을 가리켜 보류한 결제 — 지급은 안 했다. 정기 재처리가 판매를 환불(refund_held → held_refunded)하면
+    #   빠진다. 환불을 선점한 채 멈춘 것(held_refunding)도 여기 남는다
     ev_review = [{"eventId": e.event_id, "saleId": e.sale_id, "clientReference": (e.payload or {}).get("clientReference"),
                   "account": (e.payload or {}).get("account"), "productId": (e.payload or {}).get("productId")}
                  for e in sess.scalars(select(V8Event).where(V8Event.order_id.is_(None),
@@ -901,11 +922,13 @@ def v8_health(stale_minutes: int = 15, limit: int = 50, reprocess_stale_minutes:
         "lastSummary": (hb.payload or {}).get("summary") if hb is not None else None,
         "stale": _v8_configured() and (last is None or _now() - last > timedelta(minutes=reprocess_stale_minutes)),
     }
+    # 마지막 정기 재처리가 본, 다른 곳으로 알림이 전달됐는데 이 IAP 엔 기록이 없는 판매(_delivered_elsewhere) — 자동 지급·환불 안 함
+    elsewhere = list(((hb.payload or {}).get("deliveredElsewhere") or []) if hb is not None else [])[:limit]
     return {
-        "ok": not (stuck or refund_failed or needs_review or ev_fail or ev_review or ev or reprocess["stale"]),
+        "ok": not (stuck or refund_failed or needs_review or ev_fail or ev_review or ev or elsewhere or reprocess["stale"]),
         "stuckOrders": stuck, "refundFailed": refund_failed, "refundFailedEvents": ev_fail,
         "needsReview": needs_review, "needsReviewEvents": ev_review, "unprocessedEvents": ev,
-        "reprocess": reprocess,
+        "deliveredElsewhere": elsewhere, "reprocess": reprocess,
     }
 
 
@@ -920,13 +943,13 @@ def _v8_configured() -> bool:
     return bool(config.v8_webhook_secret and config.v8_verses)
 
 
-def _record_heartbeat(sess, summary: dict) -> None:
+def _record_heartbeat(sess, summary: dict, delivered_elsewhere: Optional[list] = None) -> None:
     sess.rollback()
     hb = sess.scalar(select(V8Event).where(V8Event.event_id == HEARTBEAT_EVENT_ID))
     if hb is None:
         hb = V8Event(event_id=HEARTBEAT_EVENT_ID, verse_id="*", payload={}, result=HEARTBEAT_RESULT)
         sess.add(hb)
-    hb.payload = {"summary": summary}
+    hb.payload = {"summary": summary, "deliveredElsewhere": delivered_elsewhere or []}
     hb.processed_at = _now()
     try:
         sess.commit()
@@ -947,6 +970,35 @@ ORPHAN_DELIVER_GRACE_SECONDS = 600
 ORPHAN_DELIVER_EVENT_PREFIX = "orphan-deliver"
 HELD_RESULT = "needs_review"  # 참조값이 다른 계정의 주문을 가리켜 보류한 결제(이벤트 result, order_id 없음)
 HELD_REFUNDING = "held_refunding"  # 보류 결제 환불을 선점함(재처리) — 오래 남으면 다시 선점
+
+
+DELIVERED_ELSEWHERE = "delivered_elsewhere"
+
+
+def _delivered_elsewhere(sess, sale: dict) -> Optional[str]:
+    """이 IAP 에 흔적이 없는 판매인데 V8 은 알림 전달에 성공(2xx)했다고 하는가 → 그 전달의 eventId(없으면 "") 또는 None.
+
+    정상 구성(verse 하나에 IAP 하나)에선 나올 수 없는 조합이다: 우리 웹훅이 2xx 를 돌려줬다면 그 eventId 의 이벤트 행이 있다.
+    그런데도 없다면 같은 verse 를 `API_V8_VERSES` 에 둔 다른 IAP 배포(인터널 등)가 알림을 받아 지급했거나, 이 IAP DB 를 되돌린
+    것이다. 그런 판매를 '알림 미도착'으로 보고 자동 지급·환불하면 이중 지급이나 지급+환불이 된다 → 재처리는 건너뛰고 보고만 한다.
+    - 전달 기록(externalDelivery)이 없거나 dict 가 아니거나 성공이 아니면(FAILED·EXHAUSTED 등) None — 예전 동작 그대로.
+    - 성공했어도 그 전달의 eventId 로 이벤트 행이 이 DB 에 있으면 None — 우리가 받은 알림이다(예: 판매를 안 잡고 풀어 둔 보류
+      `held_released` — 판매 처리는 재처리 몫)."""
+    d = sale.get("externalDelivery")
+    if not isinstance(d, dict):
+        return None
+    try:
+        http_ok = 200 <= int(d.get("httpStatus")) < 300
+    except (TypeError, ValueError):
+        http_ok = False
+    if str(d.get("status") or "").upper() != "SUCCESS" and not http_ok:
+        return None
+    payload = d.get("requestPayload")
+    eid = payload.get("eventId") if isinstance(payload, dict) else None
+    eid = eid if isinstance(eid, str) else ""
+    if eid and sess.scalar(select(V8Event.id).where(V8Event.event_id == eid)) is not None:
+        return None
+    return eid
 
 
 def _orphan_order(sess, verse: str, sale: dict) -> tuple[Optional[V8Order], Optional[str]]:
@@ -1012,7 +1064,10 @@ def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: in
        - 붙일 주문이 있으면(참조값 주문 또는 같은 verse·계정·상품·대조 창 안 PENDING/EXPIRED/CANCELED, g2-sync 재시도가 끝난 뒤)
          `deliver_orphan` — 웹훅과 같은 process_event(판매 재확인·한도 재검사·_request_product, 거절이면 그때 환불)
        - 없거나(참조값 없는 판매에 후보 주문이 둘 이상이면 엉뚱한 아바타 지급을 피해 `ambiguous_orders` 로) 대조 시간 + 10분 유예 뒤 `refund_orphan` — (계정, 상품) 잠금 → 다시 확인 → 이벤트로 선점 기록 → 환불
-    항목 하나가 예외로 끝나도 그 항목만 `result=error` 로 남기고 다음으로 간다(정기 실행이 한 건 때문에 통째로 멈추지 않게).
+       - 단, V8 이 그 판매의 알림 전달에 성공(2xx)했는데 이 IAP 엔 그 알림 기록이 없으면 지급도 환불도 하지 않고
+         `delivered_elsewhere` 로 보고만 한다(_delivered_elsewhere — 다른 IAP 배포가 받았거나 DB 되돌림. health `deliveredElsewhere`)
+    항목 하나가 예외로 끝나도 그 항목만 `result=error` 로 남기고 다음으로 간다(정기 실행이 한 건 때문에 통째로 멈추지 않게) —
+    알림 미도착 스캔은 판매 하나 단위(`scan_sale`), 그 verse 판매들의 사용 여부 조회 실패는 `scan_sales`(정기 실행 성공으로 안 침).
     `scheduled=true`(워커 정기 작업): V8 이 설정돼 있으면(웹훅 비밀·verse) 결제 스위치(API_V8_PAYMENT_ENABLED — 새 주문만 막는다)와
     무관하게 돈다(차단 중에도 환불 재시도·알림 미도착 처리·보류 환불이 쌓이지 않게). 끝까지 돌면 마지막 성공 시각을 남긴다(health
     `reprocess`). 이전 정기 실행이 아직 돌고
@@ -1036,12 +1091,14 @@ def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: in
         try:
             out = _reprocess(sess, dry_run, stale_minutes, orphan_hours, scheduled)
             if not dry_run:
-                if any(k.startswith("list_sales_failed") for k in out["summary"]):
-                    # V8 판매 조회가 실패한 실행은 성공으로 치지 않는다 — 알림 미도착 스캔도 못 했으므로(토큰 만료·V8 장애)
-                    # heartbeat 를 갱신하지 않아 reprocess_stale_minutes 뒤 health 가 ok=false 가 되게 한다.
-                    logger.error(f"[V8_REPROCESS] sales listing failed; heartbeat not updated :: {out['summary']}")
+                if any(k.startswith(("list_sales_failed", "scan_sales")) for k in out["summary"]):
+                    # V8 판매 조회(또는 그 판매들의 사용 여부 조회)가 실패한 실행은 성공으로 치지 않는다 — 알림 미도착 스캔을
+                    # 못 했으므로(토큰 만료·V8 장애) heartbeat 를 갱신하지 않아 reprocess_stale_minutes 뒤 health 가 ok=false.
+                    logger.error(f"[V8_REPROCESS] sales scan failed; heartbeat not updated :: {out['summary']}")
                 else:
-                    _record_heartbeat(sess, out["summary"])
+                    elsewhere = [{k: a.get(k) for k in ("verse", "saleId", "productId", "account", "deliveryEventId")}
+                                 for a in out["actions"] if a["action"] == DELIVERED_ELSEWHERE]
+                    _record_heartbeat(sess, out["summary"], elsewhere)
             return out
         finally:
             conn.execute(text("SELECT pg_advisory_unlock(hashtext(:k))"), {"k": REPROCESS_LOCK_KEY})
@@ -1101,8 +1158,6 @@ class _Guard:
 
 
 def _reprocess(sess, dry_run: bool, stale_minutes: int, orphan_hours: int, scheduled: bool) -> dict:
-    from sqlalchemy.exc import IntegrityError, OperationalError
-
     from shared.utils.v8 import sale_stage
 
     actions: list[dict] = []
@@ -1179,67 +1234,95 @@ def _reprocess(sess, dry_run: bool, stale_minutes: int, orphan_hours: int, sched
         except Exception as ex:  # noqa: BLE001
             actions.append({"action": "list_sales_failed", "verse": verse, "error": str(ex)})
             continue
-        pool = [x for x in sales if sale_is_completed(x) and (sale_stage(x) or "") in allowed]
-        used = _used_sale_ids(sess, verse, [str(x.get("id")) for x in pool])
-        sess.commit()
-        for x in pool:
-            sid = str(x.get("id"))
-            created = _v8_dt(x.get("createdAt"))
-            if sid in used or created is None or created < since:
-                continue
-            age = _now() - created
-            if age < timedelta(seconds=ORPHAN_DELIVER_GRACE_SECONDS):
-                continue
-            account, sku = sale_wallet(x), sale_product(x)
-            order, why = _orphan_order(sess, verse, x)
+        scan = {"action": "scan_sales", "verse": verse}
+        used: set[str] = set()
+        with _Guard(sess, scan):
+            pool = [x for x in sales if sale_is_completed(x) and (sale_stage(x) or "") in allowed]
+            used = _used_sale_ids(sess, verse, [str(x.get("id")) for x in pool])
             sess.commit()
-            if order is not None:
-                # 알림 미도착 — 주문이 남아 있으니 환불하지 않고 지급한다(웹훅과 같은 경로, 거절이면 거기서 환불)
-                actions.append({"action": "deliver_orphan", "verse": verse, "saleId": sid, "productId": sku,
-                                "account": account, "orderId": str(order.uuid)})
-                if not dry_run:
-                    with _Guard(sess, actions[-1]):
-                        try:
-                            r = process_event(sess, _orphan_delivery_body(verse, x))
-                            actions[-1]["result"] = json.loads(r.body).get("result")
-                        except OperationalError as ex:  # lock_timeout — 같은 (계정, 상품) 웹훅이 처리 중. 다음 재처리로
-                            sess.rollback()
-                            actions[-1]["result"] = "skipped_lock_timeout"
-                            logger.warning(f"[V8_ORPHAN] lock timeout sale={sid} :: {ex.orig.__class__.__name__ if ex.orig else ex}")
-                continue
-            if age < grace:
-                continue  # 붙일 주문이 아직 안 보인다 — 환불은 대조 시간 + 유예 뒤
-            actions.append({"action": "refund_orphan", "verse": verse, "saleId": sid, "productId": sku, "account": account,
-                            **({"reason": why} if why else {})})
-            if dry_run:
-                continue
-            ev_id = f"orphan:{verse}:{sid}"
-            with _Guard(sess, actions[-1]):
-                try:
-                    # 웹훅과 같은 (계정, 상품) 잠금 → 그 안에서 다시 확인 → 이벤트로 판매 선점(유일 제약) → 커밋(잠금 해제) → 환불
-                    sess.execute(text(f"SET LOCAL lock_timeout = '{ORPHAN_LOCK_TIMEOUT}'"))
-                    sess.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"v8acct:{account}:{sku}"})
-                    if _used_sale_ids(sess, verse, [sid]):
-                        sess.commit()
-                        actions[-1]["result"] = "skipped_used"
-                        continue
-                    ev = V8Event(event_id=ev_id, verse_id=verse, sale_id=sid, payload={
-                        "eventId": ev_id, "eventType": ORPHAN_EVENT_TYPE, "verseId": verse, "saleId": sid,
-                        "account": account, "productId": sku, "reason": f"orphan sale ({why or 'no order/event'})"})
-                    sess.add(ev)
-                    sess.commit()
-                except IntegrityError:
-                    sess.rollback()
-                    actions[-1]["result"] = "skipped_concurrent"
-                    continue
-                except OperationalError as ex:  # lock_timeout — 같은 (계정, 상품) 웹훅이 처리 중. 이 판매만 다음 재처리로
-                    sess.rollback()
-                    actions[-1]["result"] = "skipped_lock_timeout"
-                    logger.warning(f"[V8_ORPHAN] lock timeout sale={sid} :: {ex.orig.__class__.__name__ if ex.orig else ex}")
-                    continue
-                actions[-1]["result"] = _refund(sess, verse, sid, ev_id, None, f"orphan sale ({why or 'no order/event'})", sales)
-                _finish(sess, ev_id, f"orphan_{actions[-1]['result']}")
+        if scan.get("result") == "error":
+            actions.append(scan)
+            continue
+        for x in pool:
+            # 판매 하나의 처리 전체를 격리한다 — 한 판매의 예외(이상한 판매 모양·DB 오류)가 뒤 판매들까지 멈추지 않게
+            item = {"action": "scan_sale", "verse": verse, "saleId": str(x.get("id"))}
+            with _Guard(sess, item):
+                _scan_orphan_sale(sess, verse, x, sales, used, since, grace, dry_run, actions)
+            if item.get("result") == "error":
+                actions.append(item)
     summary = _summarize(actions)
     if actions or scheduled:
         logger.info(f"[V8_REPROCESS] dry_run={dry_run} scheduled={scheduled} summary={json.dumps(summary, sort_keys=True)}")
     return {"dryRun": dry_run, "actions": actions, "summary": summary}
+
+
+def _scan_orphan_sale(sess, verse: str, x: dict, sales: list, used: set, since: datetime, grace: timedelta,
+                      dry_run: bool, actions: list) -> None:
+    """재처리 5단계의 판매 하나 — 알림이 끝내 안 온 판매면 주문에 지급(deliver_orphan)하거나 환불(refund_orphan)한다."""
+    from sqlalchemy.exc import IntegrityError, OperationalError
+
+    sid = str(x.get("id"))
+    created = _v8_dt(x.get("createdAt"))
+    if sid in used or created is None or created < since:
+        return
+    age = _now() - created
+    if age < timedelta(seconds=ORPHAN_DELIVER_GRACE_SECONDS):
+        return
+    account, sku = sale_wallet(x), sale_product(x)
+    elsewhere = _delivered_elsewhere(sess, x)
+    if elsewhere is not None:
+        # 알림은 성공적으로 전달됐는데(2xx) 이 IAP 엔 기록이 없다 — 정상 구성(verse 하나에 IAP 하나)에선 나올 수 없다.
+        # 다른 IAP 가 지급했을 수 있으니 지급도 환불도 하지 않고 보고만(health deliveredElsewhere)
+        sess.commit()
+        logger.error(f"[V8_ORPHAN] sale delivered elsewhere, not touching :: verse={verse} sale={sid} event={elsewhere}")
+        actions.append({"action": DELIVERED_ELSEWHERE, "verse": verse, "saleId": sid, "productId": sku,
+                        "account": account, "deliveryEventId": elsewhere or None})
+        return
+    order, why = _orphan_order(sess, verse, x)
+    sess.commit()
+    if order is not None:
+        # 알림 미도착 — 주문이 남아 있으니 환불하지 않고 지급한다(웹훅과 같은 경로, 거절이면 거기서 환불)
+        actions.append({"action": "deliver_orphan", "verse": verse, "saleId": sid, "productId": sku,
+                        "account": account, "orderId": str(order.uuid)})
+        if not dry_run:
+            with _Guard(sess, actions[-1]):
+                try:
+                    r = process_event(sess, _orphan_delivery_body(verse, x))
+                    actions[-1]["result"] = json.loads(r.body).get("result")
+                except OperationalError as ex:  # lock_timeout — 같은 (계정, 상품) 웹훅이 처리 중. 다음 재처리로
+                    sess.rollback()
+                    actions[-1]["result"] = "skipped_lock_timeout"
+                    logger.warning(f"[V8_ORPHAN] lock timeout sale={sid} :: {ex.orig.__class__.__name__ if ex.orig else ex}")
+        return
+    if age < grace:
+        return  # 붙일 주문이 아직 안 보인다 — 환불은 대조 시간 + 유예 뒤
+    actions.append({"action": "refund_orphan", "verse": verse, "saleId": sid, "productId": sku, "account": account,
+                    **({"reason": why} if why else {})})
+    if dry_run:
+        return
+    ev_id = f"orphan:{verse}:{sid}"
+    with _Guard(sess, actions[-1]):
+        try:
+            # 웹훅과 같은 (계정, 상품) 잠금 → 그 안에서 다시 확인 → 이벤트로 판매 선점(유일 제약) → 커밋(잠금 해제) → 환불
+            sess.execute(text(f"SET LOCAL lock_timeout = '{ORPHAN_LOCK_TIMEOUT}'"))
+            sess.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"v8acct:{account}:{sku}"})
+            if _used_sale_ids(sess, verse, [sid]):
+                sess.commit()
+                actions[-1]["result"] = "skipped_used"
+                return
+            ev = V8Event(event_id=ev_id, verse_id=verse, sale_id=sid, payload={
+                "eventId": ev_id, "eventType": ORPHAN_EVENT_TYPE, "verseId": verse, "saleId": sid,
+                "account": account, "productId": sku, "reason": f"orphan sale ({why or 'no order/event'})"})
+            sess.add(ev)
+            sess.commit()
+        except IntegrityError:
+            sess.rollback()
+            actions[-1]["result"] = "skipped_concurrent"
+            return
+        except OperationalError as ex:  # lock_timeout — 같은 (계정, 상품) 웹훅이 처리 중. 이 판매만 다음 재처리로
+            sess.rollback()
+            actions[-1]["result"] = "skipped_lock_timeout"
+            logger.warning(f"[V8_ORPHAN] lock timeout sale={sid} :: {ex.orig.__class__.__name__ if ex.orig else ex}")
+            return
+        actions[-1]["result"] = _refund(sess, verse, sid, ev_id, None, f"orphan sale ({why or 'no order/event'})", sales)
+        _finish(sess, ev_id, f"orphan_{actions[-1]['result']}")

@@ -1819,3 +1819,154 @@ class TestIntentFixedPassSeason:
         season["window"] = None
         r = intent(client, p, avatarAddress="0x" + "6" * 40)
         assert r.status_code == 400 and r.json()["detail"]["code"] == "NOT_BUYABLE"
+
+
+# ───────────────────────────────────────────── 다섯째 리뷰(12/4) — 자동 지급·환불의 판정 근거 · 예전 본문 · 판매 단위 격리
+
+
+def _delivered(eid="other-iap-event", **over) -> dict:
+    """g2-sync 판매 상세의 외부 전달 기록 — 2xx 를 받은 전달(status SUCCESS)."""
+    return {"status": "SUCCESS", "httpStatus": 200, "attemptCount": 1, "requestPayload": {"eventId": eid}, **over}
+
+
+class TestOrphanDeliveredElsewhere:
+    """🟡1 판매의 외부 전달이 성공(2xx)했는데 이 IAP 에 그 알림 기록이 없다 — 정상 구성(verse 하나에 IAP 하나)에선 없는 조합.
+    다른 IAP 배포가 같은 verse 알림을 받았거나 DB 를 되돌린 것이므로 자동 지급·환불하지 않고 health 에 드러낸다."""
+
+    @pytest.mark.parametrize("with_order", [False, True], ids=["no_order", "waiting_order"])
+    @pytest.mark.parametrize("delivery", [
+        _delivered(),
+        {"status": "success", "requestPayload": {"eventId": "x"}},
+        {"status": "FAILED", "httpStatus": 204},
+    ], ids=["SUCCESS_200", "lowercase_success", "http_2xx"])
+    def test_not_delivered_nor_refunded_and_alerted(self, client, db_session, fake_sales, admin_headers, with_order, delivery):
+        p = make_product(db_session)
+        if with_order:
+            oid = intent(client, p).json()["orderId"]
+            _age_order(db_session, oid, 20)
+        sid = fake_sales.add(p.google_sku, 299, created=datetime.now(timezone.utc) - timedelta(minutes=50))
+        fake_sales.sales[-1]["externalDelivery"] = delivery
+
+        dry = _reprocess(client, admin_headers)
+        assert [(a["action"], a["saleId"]) for a in dry["actions"]] == [("delivered_elsewhere", sid)], dry
+        run = _reprocess(client, admin_headers, dry_run=False, scheduled="true")
+        assert run["summary"] == {"delivered_elsewhere": 1}, run
+        assert fake_sales.refunds == []
+        client.send_mock.assert_not_called()
+        if with_order:
+            db_session.expire_all()
+            assert db_session.scalar(select(V8Order).where(V8Order.uuid == oid)).status == V8OrderStatus.PENDING
+        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
+        assert h["ok"] is False and h["reprocess"]["stale"] is False, h
+        assert [x["saleId"] for x in h["deliveredElsewhere"]] == [sid], h
+        # 다음 실행에서도 그대로(보고만) — 판매가 스캔 범위에 있는 동안 경보가 남는다
+        assert _reprocess(client, admin_headers, dry_run=False, scheduled="true")["summary"] == {"delivered_elsewhere": 1}
+        assert fake_sales.refunds == []
+
+    def test_delivery_this_iap_received_is_processed_as_before(self, client, db_session, fake_sales, admin_headers):
+        """우리가 2xx 로 받은 알림(이벤트 행 있음 — 예: 판매를 안 잡고 풀어 둔 보류)은 예전대로 재처리가 처리한다."""
+        p = make_product(db_session)
+        sid = fake_sales.add(p.google_sku, 299, created=datetime.now(timezone.utc) - timedelta(hours=1))
+        fake_sales.sales[-1]["externalDelivery"] = _delivered("our-event")
+        db_session.add(V8Event(event_id="our-event", verse_id=VERSE, payload={}, result="held_released",
+                               processed_at=datetime.now(timezone.utc)))
+        db_session.commit()
+        run = _reprocess(client, admin_headers, dry_run=False)
+        assert [(a["action"], a["result"]) for a in run["actions"]] == [("refund_orphan", "refunded")], run
+        assert fake_sales.refunds == [sid]
+
+    @pytest.mark.parametrize("delivery", [None, "oops", {"status": "EXHAUSTED", "httpStatus": 500}, {"status": "FAILED"}],
+                             ids=["none", "not_dict", "exhausted_500", "failed"])
+    def test_without_successful_delivery_unchanged(self, client, db_session, fake_sales, admin_headers, delivery):
+        p = make_product(db_session)
+        sid = fake_sales.add(p.google_sku, 299, created=datetime.now(timezone.utc) - timedelta(hours=1))
+        fake_sales.sales[-1]["externalDelivery"] = delivery
+        run = _reprocess(client, admin_headers, dry_run=False)
+        assert [(a["action"], a["result"]) for a in run["actions"]] == [("refund_orphan", "refunded")], run
+        assert fake_sales.refunds == [sid]
+
+
+class TestOldBodyLaterSale:
+    """🟡2 purchaseId 없는 예전 본문 이벤트가 미처리로 남았다가, 주문을 못 찾은 채 그보다 한참 뒤의 판매(다른 결제)를
+    가져가 환불하던 것 — 이벤트 시각 + 허용 오차보다 뒤에 생긴 판매는 이 이벤트의 판매일 수 없다. 붙이지 않고 미룬다."""
+
+    def _old_event(self, db_session, sku, minutes_ago):
+        ts = int((datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).timestamp())
+        body = {"eventId": "old-body-1", "eventType": "vx_shop.purchase", "verseId": VERSE, "account": PLAYER.address,
+                "productId": sku, "quantity": 1, "stage": "PROD", "timestamp": ts}
+        db_session.add(V8Event(event_id="old-body-1", verse_id=VERSE, payload=body,
+                               created_at=datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)))
+        db_session.commit()
+
+    def test_later_sale_is_not_taken_and_its_order_gets_it(self, client, db_session, fake_sales, admin_headers):
+        p = make_product(db_session)
+        self._old_event(db_session, p.google_sku, 60)  # 판매 1(이미 다른 경로로 처리돼 목록 범위 밖)의 예전 알림
+        oid = intent(client, p).json()["orderId"]  # 그 뒤 새 주문 + 결제(판매 2) — 알림 미도착
+        _age_order(db_session, oid, 20)
+        sid2 = fake_sales.add(p.google_sku, 299, created=datetime.now(timezone.utc) - timedelta(minutes=15))
+
+        run = _reprocess(client, admin_headers, dry_run=False)
+        got = [(a["action"], a.get("result")) for a in run["actions"]]
+        assert ("reprocess_event", "sale_after_event") in got, run
+        assert fake_sales.refunds == []  # 판매 2 를 '주문 없는 결제'로 환불하지 않는다
+        assert ("deliver_orphan", "delivered") in got, run  # 판매 2 는 제 주문에 지급
+        db_session.expire_all()
+        o = db_session.scalar(select(V8Order).where(V8Order.uuid == oid))
+        assert o.status == V8OrderStatus.DELIVERED and o.sale_id == sid2
+        ev = db_session.scalar(select(V8Event).where(V8Event.event_id == "old-body-1"))
+        assert ev.processed_at is None and ev.sale_id is None  # 운영 확인 대상으로 남는다(health unprocessedEvents)
+        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
+        assert [e["eventId"] for e in h["unprocessedEvents"]] == ["old-body-1"], h
+
+    def test_sale_within_tolerance_is_still_refunded_as_orderless(self, client, db_session, fake_sales, admin_headers):
+        p = make_product(db_session)
+        self._old_event(db_session, p.google_sku, 60)
+        sid = fake_sales.add(p.google_sku, 299, created=datetime.now(timezone.utc) - timedelta(minutes=59))
+        run = _reprocess(client, admin_headers, dry_run=False)
+        assert [(a["action"], a["result"]) for a in run["actions"]] == [("reprocess_event", "no_order_refunded")], run
+        assert fake_sales.refunds == [sid]
+
+
+class TestOrphanScanIsolation:
+    """🟢 판매 단위 처리 전체가 항목 격리(_Guard) 안 — 한 판매의 예외가 실행 전체를 500 으로 끝내지 않는다."""
+
+    def test_one_bad_sale_does_not_stop_the_scan(self, client, db_session, fake_sales, admin_headers, monkeypatch):
+        import app.api.v8 as v8mod
+
+        p = make_product(db_session)
+        bad = fake_sales.add(p.google_sku, 299, created=datetime.now(timezone.utc) - timedelta(hours=2))
+        p2 = make_product(db_session, sku="g_pkg_v8test02")
+        good = fake_sales.add(p2.google_sku, 299, created=datetime.now(timezone.utc) - timedelta(hours=1))
+        real = v8mod._orphan_order
+
+        def poison(sess, verse, sale):
+            if str(sale.get("id")) == bad:
+                raise RuntimeError("poison")
+            return real(sess, verse, sale)
+
+        monkeypatch.setattr(v8mod, "_orphan_order", poison)
+        run = _reprocess(client, admin_headers, dry_run=False)
+        got = {a["saleId"]: (a["action"], a["result"], a.get("error")) for a in run["actions"]}
+        assert got == {bad: ("scan_sale", "error", "RuntimeError"), good: ("refund_orphan", "refunded", None)}, run
+        assert fake_sales.refunds == [good]
+
+    def test_used_lookup_failure_is_isolated_and_blocks_heartbeat(self, client, db_session, fake_sales, admin_headers,
+                                                                  monkeypatch):
+        import app.api.v8 as v8mod
+
+        p = make_product(db_session)
+        fake_sales.add(p.google_sku, 299, created=datetime.now(timezone.utc) - timedelta(hours=1))
+        old = datetime.now(timezone.utc) - timedelta(hours=2)
+        db_session.execute(V8Event.__table__.update().where(V8Event.event_id == "v8:reprocess:heartbeat")
+                           .values(processed_at=old))
+        db_session.commit()
+
+        def boom(*a, **k):
+            raise RuntimeError("db hiccup")
+
+        monkeypatch.setattr(v8mod, "_used_sale_ids", boom)
+        run = _reprocess(client, admin_headers, dry_run=False, scheduled="true")
+        assert run["summary"] == {"scan_sales:error": 1}, run
+        assert fake_sales.refunds == []
+        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
+        assert h["reprocess"]["stale"] is True, h  # 스캔을 못 한 실행은 성공으로 치지 않는다

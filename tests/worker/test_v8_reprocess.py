@@ -114,3 +114,11 @@ def test_scheduled_every_10_minutes():
         assert "iap.v8_reprocess" in celery_app.tasks
     assert entry["schedule"].minute == set(range(0, 60, 10))
     assert entry["options"]["queue"] == "background_job_queue"
+
+
+def test_attention_includes_delivered_elsewhere_and_scan_errors(mod):
+    """다섯째 리뷰(12/4): 다른 곳으로 전달된 판매(자동 지급·환불 건너뜀)·판매 스캔 오류도 경고 수준 로그."""
+    assert mod._attention({"delivered_elsewhere": 1})
+    assert mod._attention({"scan_sale:error": 1})
+    assert mod._attention({"scan_sales:error": 1})
+    assert not mod._attention({"deliver_orphan:delivered": 1, "refund_orphan:refunded": 2})
