@@ -148,8 +148,9 @@ def redeem_code(
                     "product_code": redeem_response.product_code,
                     "target_user_id": request.target_user_id,
                 },
-                agent_addr=request.agent_address.lower(),
-                avatar_addr=request.avatar_address.lower(),
+                # 위 형식 검증과 같은 값(`format_addr`: `0x` + 소문자)으로 저장한다.
+                agent_addr=format_addr(request.agent_address),
+                avatar_addr=format_addr(request.avatar_address),
                 order_id=order_id,
                 purchased_at=datetime.now(timezone.utc),
                 product_id=product.id,

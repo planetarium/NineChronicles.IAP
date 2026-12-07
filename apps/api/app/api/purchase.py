@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 import requests
 import structlog
 from fastapi import APIRouter, Depends, Header, Query
-from shared._graphql import GQL
+from shared._graphql import create_headless_token
 from shared.consts import PROD_STAGES
 from shared.enums import (
     PackageName,
@@ -101,10 +101,7 @@ def reject_malformed_address(sess, receipt: Receipt) -> None:
         return
     receipt.status = ReceiptStatus.INVALID
     receipt.msg = f"Invalid address format: {', '.join(bad)}"
-    logger.warning(
-        f"[INVALID_ADDRESS] {receipt.uuid} :: agent={short_addr(receipt.agent_addr)} "
-        f"avatar={short_addr(receipt.avatar_addr)}"
-    )
+    # 로그는 raise_error 가 남기는 한 줄(영수증 uuid + msg)로 충분하다 — 값은 영수증에 있다.
     raise_error(sess, receipt, ValueError(receipt.msg))
 
 
@@ -130,14 +127,15 @@ def verify_avatar_owner(receipt: Receipt) -> Optional[str]:
     resp = None
     try:
         gql_url = config.converted_gql_url_map[receipt.planet_id]
-        gql = GQL(gql_url, jwt_secret=config.headless_jwt_secret)
+        # `GQL(...)` 생성자는 스키마 introspection(timeout 없음)을 한다 — 토큰만 직접 만든다.
+        token = create_headless_token(config.headless_jwt_secret)
         resp = requests.post(
             gql_url,
             json={
                 "query": AVATAR_OWNER_QUERY,
                 "variables": {"avatarAddress": receipt.avatar_addr},
             },
-            headers={"Authorization": f"Bearer {gql.create_token()}"},
+            headers={"Authorization": f"Bearer {token}"},
             timeout=5,
         )
     except Exception as e:  # noqa: BLE001 — 어떤 실패든 "확인 못 함"이다
@@ -208,6 +206,23 @@ def save_purchase_signal(
     때마다 다시 보고되는데, 그때의 agent/avatar는 최초 구매자와 다를 수 있다.
     지급 대상은 최초 신호로 고정한다.
     """
+    # 이 신호의 주소가 배치에서 그대로 지급 대상이 된다. 형식이 틀린 주소는 기록하지 않는다
+    #   (빈 값은 아래 저장처럼 None 으로 기록한다 — 배치가 알림만 띄운다). 순수 검사라
+    #   DB 조회보다 먼저 한다. 검증한 값(`format_addr`)과 같은 값으로 저장한다.
+    agent_address = format_addr(agent_address) if agent_address else ""
+    avatar_address = format_addr(avatar_address) if avatar_address else ""
+    bad = [
+        x
+        for x in (agent_address, avatar_address)
+        if x and not is_valid_address(x)
+    ]
+    if bad:
+        logger.warning(
+            "[PURCHASE_LOG] 주소 형식이 틀린 결제 신호는 기록하지 않는다: "
+            f"agent={short_addr(agent_address)} avatar={short_addr(avatar_address)}"
+        )
+        return
+
     if sess.scalar(
         select(PurchaseSignal.id).where(
             PurchaseSignal.purchase_token == purchase_token
@@ -236,20 +251,6 @@ def save_purchase_signal(
     if known_sku is None:
         logger.warning(
             f"[PURCHASE_LOG] 모르는 sku 의 결제 신호는 기록하지 않는다: {product_id!r}"
-        )
-        return
-
-    # 이 신호의 주소가 배치에서 그대로 지급 대상이 된다. 형식이 틀린 주소는 기록하지 않는다
-    #   (빈 값은 위 docstring 대로 기록한다 — 배치가 알림만 띄운다).
-    bad = [
-        x
-        for x in (agent_address, avatar_address)
-        if x and not is_valid_address(format_addr(x))
-    ]
-    if bad:
-        logger.warning(
-            "[PURCHASE_LOG] 주소 형식이 틀린 결제 신호는 기록하지 않는다: "
-            f"agent={short_addr(agent_address)} avatar={short_addr(avatar_address)}"
         )
         return
 
@@ -323,7 +324,6 @@ def check_required_level(sess, receipt: Receipt, product: Product) -> Receipt:
         if cached_data.level < product.required_level:
             gql_url = config.converted_gql_url_map[receipt.planet_id]
 
-            gql = GQL(gql_url, jwt_secret=config.headless_jwt_secret)
             resp = None
             try:
                 resp = requests.post(
@@ -332,7 +332,10 @@ def check_required_level(sess, receipt: Receipt, product: Product) -> Receipt:
                         "query": AVATAR_LEVEL_QUERY,
                         "variables": {"avatarAddress": receipt.avatar_addr},
                     },
-                    headers={"Authorization": f"Bearer {gql.create_token()}"},
+                    headers={
+                        "Authorization": "Bearer "
+                        + create_headless_token(config.headless_jwt_secret)
+                    },
                     timeout=1,
                 )
                 cached_data.level = resp.json()["data"]["stateQuery"]["avatar"]["level"]
@@ -1427,19 +1430,6 @@ def mileage_product(
         receipt.status = ReceiptStatus.TIME_LIMIT
         raise_error(sess, receipt, ValueError(f"Not in product opening time"))
 
-    # 마일리지 차감은 되돌릴 수 없다. 지급 대상 아바타가 체인에 있고 이 agent 소유인지
-    #   먼저 확인한다 — 없는 아바타로 사면 차감만 되고 지급 tx 는 FailedLoadStateException 으로
-    #   실패한다(2026-12-07 receipt 3008441). 노드 조회가 실패해도 차감하지 않는다.
-    owner_error = verify_avatar_owner(receipt)
-    if owner_error:
-        receipt.status = ReceiptStatus.INVALID
-        receipt.msg = owner_error
-        logger.warning(
-            f"[MILEAGE_AVATAR_REJECTED] {receipt.uuid} :: {owner_error} :: "
-            f"agent={receipt.agent_addr} avatar={receipt.avatar_addr}"
-        )
-        raise_error(sess, receipt, ValueError(owner_error))
-
     # Fetch and validate mileage
     target_mileage = get_mileage(sess, receipt_data.agentAddress)
 
@@ -1465,6 +1455,21 @@ def mileage_product(
         receipt = check_purchase_limit(
             sess, receipt, product, limit_type="account", limit=product.account_limit
         )
+
+    # 마일리지 차감은 되돌릴 수 없다. 지급 대상 아바타가 체인에 있고 이 agent 소유인지
+    #   차감 직전에 확인한다 — 없는 아바타로 사면 차감만 되고 지급 tx 는 FailedLoadStateException
+    #   으로 실패한다(2026-12-07 receipt 3008441). 노드 조회가 실패해도 차감하지 않는다.
+    #   잔액·레벨·한도 검사 뒤에 두는 건 무인증 `/mileage` 를 두드리는 요청이 DB 에서 끝나고
+    #   헤드리스까지 가지 않게 하려는 것이다.
+    owner_error = verify_avatar_owner(receipt)
+    if owner_error:
+        receipt.status = ReceiptStatus.INVALID
+        receipt.msg = owner_error
+        logger.warning(
+            f"[MILEAGE_AVATAR_REJECTED] {receipt.uuid} :: {owner_error} :: "
+            f"agent={receipt.agent_addr} avatar={receipt.avatar_addr}"
+        )
+        raise_error(sess, receipt, ValueError(owner_error))
 
     # Handle mileage
     target_mileage.mileage -= product.mileage_price

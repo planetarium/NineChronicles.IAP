@@ -10,6 +10,20 @@ from graphql import DocumentNode, ExecutionResult
 from shared.consts import CURRENCY_LIST
 
 
+def create_headless_token(jwt_secret: str) -> str:
+    """헤드리스 GraphQL 인증용 JWT. `GQL(...)` 은 생성 시 스키마를 통째로 받아오므로(timeout 없음),
+    토큰만 필요한 곳(직접 `requests.post` 하는 구매 경로)은 이 함수를 쓴다."""
+    iat = datetime.datetime.utcnow()
+    return jwt.encode(
+        {
+            "iat": iat,
+            "exp": iat + datetime.timedelta(minutes=1),
+            "iss": "planetariumhq.com",
+        },
+        jwt_secret,
+    )
+
+
 class GQL:
     def __init__(self, url: str, jwt_secret: str = None):
         assert url is not None
@@ -26,15 +40,7 @@ class GQL:
             self.ds = DSLSchema(self.client.schema)
 
     def create_token(self) -> str:
-        iat = datetime.datetime.utcnow()
-        return jwt.encode(
-            {
-                "iat": iat,
-                "exp": iat + datetime.timedelta(minutes=1),
-                "iss": "planetariumhq.com",
-            },
-            self.__jwt_secret,
-        )
+        return create_headless_token(self.__jwt_secret)
 
     def __create_header(self):
         return {"Authorization": f"Bearer {self.create_token()}"}

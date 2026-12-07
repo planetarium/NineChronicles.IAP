@@ -85,8 +85,10 @@ class FakeSession:
         self._scalars = list(scalars)
         self.added = []
         self.commits = 0
+        self.scalar_calls = 0
 
     def scalar(self, *_a, **_kw):
+        self.scalar_calls += 1
         return self._scalars.pop(0) if self._scalars else None
 
     def execute(self, *_a, **_kw):
@@ -108,14 +110,13 @@ class FakeSession:
         return [x for x in self.added if isinstance(x, Receipt)]
 
 
-class FakeGQL:
-    """`GQL(...)` 생성자는 스키마를 받으러 네트워크에 나간다 — 토큰만 쓰므로 바꿔 끼운다."""
+HEADLESS_SECRET = "test-headless-secret"
 
-    def __init__(self, *_a, **_kw):
-        pass
 
-    def create_token(self):
-        return "token"
+def forbid_gql_client(*_a, **_kw):
+    """`GQL(...)` 생성자는 헤드리스 스키마를 통째로 받아온다(timeout 없음). 토큰만 필요한
+    구매 경로에서 만들면 매 요청이 introspection 을 한다 — 만들면 실패시킨다."""
+    raise AssertionError("purchase path must not construct a GQL client")
 
 
 class FakeResponse:
@@ -153,14 +154,19 @@ def node(monkeypatch, purchase_api):
         calls = []
 
         def post(self, url, json=None, headers=None, timeout=None, **_kw):
-            self.calls.append({"url": url, "json": json})
+            self.calls.append(
+                {"url": url, "json": json, "headers": headers, "timeout": timeout}
+            )
             if isinstance(self.reply, Exception):
                 raise self.reply
             return self.reply
 
+    import shared._graphql
+
     n = Node()
     n.calls = []
-    monkeypatch.setattr(purchase_api, "GQL", FakeGQL)
+    monkeypatch.setattr(shared._graphql.GQL, "__init__", forbid_gql_client)
+    monkeypatch.setattr(purchase_api.config, "headless_jwt_secret", HEADLESS_SECRET)
     monkeypatch.setattr(purchase_api.requests, "post", n.post)
     return n
 
@@ -313,6 +319,63 @@ def test_mileage_owned_avatar_is_deducted_and_sent(
     assert body["variables"] == {"avatarAddress": AVATAR}
 
 
+def test_avatar_owner_check_signs_token_without_gql_client(
+    purchase_api, mileage_setup, node, worker
+):
+    """소유 확인은 질의 한 번이 전부여야 한다 — `GQL(...)` 생성자(스키마 introspection,
+    timeout 없음)를 거치지 않고 헤드리스 JWT 를 직접 만들어 붙인다."""
+    import jwt
+
+    product, _wallet = mileage_setup
+    sess = FakeSession(product)
+
+    call_mileage(purchase_api, sess, free_schema())  # GQL 을 만들면 AssertionError
+
+    assert len(node.calls) == 1
+    call = node.calls[0]
+    assert call["timeout"] is not None
+    scheme, token = call["headers"]["Authorization"].split(" ", 1)
+    assert scheme == "Bearer"
+    claims = jwt.decode(token, HEADLESS_SECRET, algorithms=["HS256"])
+    assert claims["iss"] == "planetariumhq.com"
+    assert claims["exp"] > claims["iat"]
+
+
+def test_mileage_not_enough_balance_does_not_query_node(
+    purchase_api, mileage_setup, node, worker
+):
+    """`/mileage` 는 무인증이다. 잔액이 모자라는 요청은 DB 에서 끝나고 헤드리스까지 가지 않는다."""
+    product, wallet = mileage_setup
+    wallet.mileage = 100
+    sess = FakeSession(product)
+
+    with pytest.raises(ValueError):
+        call_mileage(purchase_api, sess, free_schema())
+
+    assert sess.receipts()[0].status == ReceiptStatus.NOT_ENOUGH_MILEAGE
+    assert wallet.mileage == 100
+    assert node.calls == []
+    assert worker == []
+
+
+def test_mileage_purchase_limit_exceeded_does_not_query_node(
+    purchase_api, monkeypatch, node, worker
+):
+    product = make_product(ProductType.MILEAGE, mileage_price=160, daily_limit=1)
+    wallet = Mileage(agent_addr=AGENT, mileage=500)
+    monkeypatch.setattr(purchase_api, "get_mileage", lambda _sess, _addr: wallet)
+    monkeypatch.setattr(purchase_api, "get_purchase_count", lambda *_a, **_kw: 5)
+    sess = FakeSession(product)
+
+    with pytest.raises(ValueError):
+        call_mileage(purchase_api, sess, free_schema())
+
+    assert sess.receipts()[0].status == ReceiptStatus.PURCHASE_LIMIT_EXCEED
+    assert wallet.mileage == 500
+    assert node.calls == []
+    assert worker == []
+
+
 # ---------------------------------------------------------------- /free
 
 
@@ -366,6 +429,60 @@ def test_request_rejects_malformed_address(purchase_api, worker, agent, avatar):
     assert worker == []
 
 
+def google_request_schema(agent, avatar):
+    order = {
+        "orderId": "GPA.addr-test",
+        "productId": "g_test_sku",
+        "purchaseTime": 1790000000000,
+        "purchaseToken": "token-addr-test",
+    }
+    payload = {"json": json.dumps(order), "signature": "sig"}
+    return ReceiptSchema(
+        store=Store.GOOGLE,
+        data=json.dumps(
+            {
+                "Store": "GooglePlay",
+                "TransactionID": order["orderId"],
+                "Payload": json.dumps(payload),
+            }
+        ),
+        agentAddress=agent,
+        avatarAddress=avatar,
+        planetId=PLANET.value.decode(),
+    )
+
+
+@pytest.mark.parametrize("agent, avatar", BAD_ADDRESSES)
+def test_google_request_rejects_malformed_address_before_store_ack(
+    purchase_api, monkeypatch, worker, agent, avatar
+):
+    """확정(ack) 안 된 Google 결제는 스토어가 자동 환불한다 — 형식이 틀린 주소는 ack·검증 전에 끊는다."""
+    store_calls = []
+    monkeypatch.setattr(
+        purchase_api,
+        "validate_google",
+        lambda *a, **kw: store_calls.append("validate") or (True, "", {}),
+    )
+    monkeypatch.setattr(
+        purchase_api, "ack_google", lambda *a, **kw: store_calls.append("ack")
+    )
+    # scalar 1회차: 같은 주문 영수증 없음, 2회차: 상품(google_sku)
+    sess = FakeSession(None, make_product(ProductType.IAP))
+
+    with pytest.raises(ValueError):
+        purchase_api.request_product(
+            google_request_schema(agent, avatar),
+            x_iap_packagename=PackageName.NINE_CHRONICLES_M,
+            sess=sess,
+        )
+
+    receipt = sess.receipts()[0]
+    assert receipt.status == ReceiptStatus.INVALID
+    assert "address" in receipt.msg.lower()
+    assert store_calls == []
+    assert worker == []
+
+
 # ---------------------------------------------------------------- /log (결제 신호)
 
 
@@ -386,6 +503,30 @@ def test_log_does_not_record_signal_with_malformed_address(purchase_api, agent, 
 
     assert response.status_code == 200  # 로깅 엔드포인트 — 클라이언트 흐름은 막지 않는다
     assert sess.added == []
+    assert sess.scalar_calls == 0  # 주소 형식은 순수 검사 — DB 조회 전에 끝낸다
+
+
+def test_log_stores_normalized_address(purchase_api):
+    """검증은 `format_addr` 한 값으로 한다 — 저장도 같은 값으로 해야 `/request` 의 Receipt 와
+    모양이 맞는다(`0x` 없는 값·대문자 → `0x`+소문자)."""
+    from shared.models.purchase_signal import PurchaseSignal
+
+    sess = FakeSession(None, 1)
+
+    purchase_api.log_request_product(
+        planet_id="0x000000000000",
+        agent_address=AGENT[2:].upper(),
+        avatar_address=AVATAR.upper().replace("0X", "0x"),
+        product_id="g_test_sku",
+        order_id="token-addr-normalize",
+        data="PurchaseSuccess",
+        sess=sess,
+    )
+
+    signals = [x for x in sess.added if isinstance(x, PurchaseSignal)]
+    assert len(signals) == 1
+    assert signals[0].agent_addr == AGENT
+    assert signals[0].avatar_addr == AVATAR
 
 
 # ---------------------------------------------------------------- redeem
@@ -421,6 +562,53 @@ def test_redeem_rejects_malformed_address_before_consuming_code(
     assert sess.added == []
 
 
+def test_redeem_stores_normalized_address(redeem_api, monkeypatch):
+    """검증한 값(`format_addr`)과 저장하는 값이 같아야 한다 — `0x` 없는 주소도 `0x`+소문자로 남긴다."""
+    from shared.schemas.redeem import RedeemRequestSchema
+
+    monkeypatch.setattr(redeem_api, "generate_redeem_jwt", lambda _sid: "redeem-token")
+    monkeypatch.setattr(
+        redeem_api.requests,
+        "post",
+        lambda *a, **kw: FakeResponse(
+            {
+                "success": True,
+                "code": "9C-TEST",
+                "product_code": "g_test_sku",
+                "issued_by": "V8",
+                "buyer_user_id": "b",
+                "used": True,
+                "used_by_user_id": "u",
+                "used_at": "2026-12-07T00:00:00Z",
+                "metadata": {},
+            },
+            201,
+        ),
+    )
+    sent = []
+    monkeypatch.setattr(
+        redeem_api, "send_to_worker", lambda name, msg: sent.append(name) or "task"
+    )
+    sess = FakeSession(make_product(ProductType.IAP))
+
+    redeem_api.redeem_code(
+        RedeemRequestSchema(
+            code="9C-TEST",
+            target_user_id="u",
+            service_id="9C",
+            agent_address=AGENT[2:].upper(),
+            avatar_address=AVATAR,
+            planet_id="0x000000000000",
+        ),
+        sess=sess,
+    )
+
+    receipt = sess.receipts()[0]
+    assert receipt.agent_addr == AGENT
+    assert receipt.avatar_addr == AVATAR
+    assert sent == ["iap.send_product"]
+
+
 # ---------------------------------------------------------------- 레벨 조회 GraphQL
 
 
@@ -430,8 +618,9 @@ def test_required_level_query_uses_variables(purchase_api, node):
     receipt = Receipt(agent_addr=AGENT, avatar_addr=AVATAR, planet_id=PLANET.value)
     sess = FakeSession(None)  # AvatarLevel 캐시 없음
 
-    purchase_api.check_required_level(sess, receipt, product)
+    purchase_api.check_required_level(sess, receipt, product)  # GQL 을 만들면 AssertionError
 
     body = node.calls[0]["json"]
     assert AVATAR not in body["query"]
     assert body["variables"] == {"avatarAddress": AVATAR}
+    assert node.calls[0]["headers"]["Authorization"].startswith("Bearer ")
