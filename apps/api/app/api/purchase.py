@@ -1324,6 +1324,18 @@ def free_product(
     # Required level
     receipt = check_required_level(sess, receipt, product)
 
+    # `/free` 도 무인증이라 남의 agent 로 그 사람의 무료 한도를 쓰고 내 아바타로 받을 수 있다
+    #   (2026-12-07 `/mileage` 탈취와 같은 구조). 한도 검사 뒤 지급 직전에 소유를 확인한다.
+    owner_error = verify_avatar_owner(receipt)
+    if owner_error:
+        receipt.status = ReceiptStatus.INVALID
+        receipt.msg = owner_error
+        logger.warning(
+            f"[FREE_AVATAR_REJECTED] {receipt.uuid} :: {owner_error} :: "
+            f"agent={receipt.agent_addr} avatar={receipt.avatar_addr}"
+        )
+        raise_error(sess, receipt, ValueError(owner_error))
+
     receipt.status = ReceiptStatus.VALID
     receipt = upsert_mileage(sess, product, receipt)
     sess.add(receipt)

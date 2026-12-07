@@ -396,6 +396,46 @@ def test_free_rejects_malformed_address(purchase_api, worker, agent, avatar):
     assert worker == []
 
 
+def call_free(purchase_api, sess, schema):
+    return purchase_api.free_product(
+        schema, x_iap_packagename=PackageName.NINE_CHRONICLES_M, sess=sess
+    )
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param(avatar_response(None), id="avatar-not-on-chain"),
+        pytest.param(avatar_response(OTHER_AGENT), id="avatar-of-other-agent"),
+        pytest.param(requests.ConnectionError("node down"), id="node-unreachable"),
+    ],
+)
+def test_free_rejects_unverified_avatar(purchase_api, node, worker, reply):
+    """남의 agent 로 무료 상품을 받아 내 아바타로 보내는 길(12/7 `/mileage` 와 같은 구조)을 막는다."""
+    node.reply = reply
+    sess = FakeSession(make_product(ProductType.FREE))
+
+    with pytest.raises(ValueError):
+        call_free(purchase_api, sess, free_schema())
+
+    receipt = sess.receipts()[0]
+    assert receipt.status == ReceiptStatus.INVALID
+    assert receipt.msg
+    assert worker == []
+    assert len(node.calls) == 1
+
+
+def test_free_owned_avatar_is_sent(purchase_api, node, worker):
+    node.reply = avatar_response(AGENT[:-2] + "AB")
+    sess = FakeSession(make_product(ProductType.FREE))
+
+    receipt = call_free(purchase_api, sess, free_schema())
+
+    assert receipt.status == ReceiptStatus.VALID
+    assert len(worker) == 1
+    assert node.calls[0]["json"]["variables"] == {"avatarAddress": AVATAR}
+
+
 # ---------------------------------------------------------------- /request
 
 
