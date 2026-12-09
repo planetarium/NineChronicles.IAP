@@ -667,3 +667,63 @@ def test_required_level_query_uses_variables(purchase_api, node):
     assert AVATAR not in body["query"]
     assert body["variables"] == {"avatarAddress": AVATAR}
     assert node.calls[0]["headers"]["Authorization"].startswith("Bearer ")
+
+
+# ---------------------------------------------------------------- 운영 차단 목록
+
+
+BANNED_AGENT = "0x6962bc1aE50a1D541Dd0fE6F732A35A9A1A73f23"
+
+
+@pytest.fixture
+def banned(monkeypatch, purchase_api):
+    monkeypatch.setattr(purchase_api.config, "banned_addresses", f" {BANNED_AGENT.lower()} , 9DE3B83C88089073176FB36642A0459CE26DB9D3 ")
+    return purchase_api.config
+
+
+def test_banned_address_set_normalizes(banned):
+    s = banned.banned_address_set
+    assert BANNED_AGENT.lower() in s
+    assert "0x9de3b83c88089073176fb36642a0459ce26db9d3" in s
+
+
+@pytest.mark.parametrize(
+    "agent, avatar",
+    [
+        pytest.param(BANNED_AGENT, AVATAR, id="banned-agent"),
+        pytest.param(AGENT, "0x9DE3B83C88089073176FB36642A0459CE26DB9D3", id="banned-avatar"),
+    ],
+)
+def test_free_rejects_banned_address_before_node(purchase_api, banned, node, worker, agent, avatar):
+    sess = FakeSession(make_product(ProductType.FREE))
+
+    with pytest.raises(ValueError):
+        call_free(purchase_api, sess, free_schema(agent, avatar))
+
+    receipt = sess.receipts()[0]
+    assert receipt.status == ReceiptStatus.INVALID
+    assert receipt.msg.startswith("Banned address")
+    assert worker == []
+    assert node.calls == []
+
+
+def test_mileage_rejects_banned_agent_without_deducting(purchase_api, banned, mileage_setup, node, worker):
+    product, wallet = mileage_setup
+    sess = FakeSession(product)
+
+    with pytest.raises(ValueError):
+        call_mileage(purchase_api, sess, free_schema(BANNED_AGENT, AVATAR))
+
+    assert wallet.mileage == 500
+    assert worker == []
+    assert node.calls == []
+
+
+def test_no_ban_list_passes(purchase_api, monkeypatch, node, worker):
+    monkeypatch.setattr(purchase_api.config, "banned_addresses", "")
+    node.reply = avatar_response(BANNED_AGENT)
+    sess = FakeSession(make_product(ProductType.FREE))
+
+    receipt = call_free(purchase_api, sess, free_schema(BANNED_AGENT, AVATAR))
+
+    assert receipt.status == ReceiptStatus.VALID

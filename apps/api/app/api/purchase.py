@@ -98,11 +98,36 @@ def reject_malformed_address(sess, receipt: Receipt) -> None:
         )
         if not is_valid_address(value)
     ]
-    if not bad:
+    if bad:
+        receipt.status = ReceiptStatus.INVALID
+        receipt.msg = f"Invalid address format: {', '.join(bad)}"
+        # 로그는 raise_error 가 남기는 한 줄(영수증 uuid + msg)로 충분하다 — 값은 영수증에 있다.
+        raise_error(sess, receipt, ValueError(receipt.msg))
+    reject_banned_address(sess, receipt)
+
+
+def reject_banned_address(sess, receipt: Receipt) -> None:
+    """운영 차단 목록(`API_BANNED_ADDRESSES`)의 agent/avatar 면 지급·마일리지 처리 **전에** INVALID 로 닫는다.
+
+    2026-12-07 마일리지 탈취 뒤에도 같은 agent 가 주입 문자열로 구매 API 를 계속 두드렸다(12/8).
+    스토어 결제(/request)는 확인(acknowledge) 전에 닫히므로 스토어가 자동 환불한다.
+    """
+    banned = config.banned_address_set
+    if not banned:
+        return
+    hit = [
+        name
+        for name, value in (
+            ("agent_addr", receipt.agent_addr),
+            ("avatar_addr", receipt.avatar_addr),
+        )
+        if value and value.lower() in banned
+    ]
+    if not hit:
         return
     receipt.status = ReceiptStatus.INVALID
-    receipt.msg = f"Invalid address format: {', '.join(bad)}"
-    # 로그는 raise_error 가 남기는 한 줄(영수증 uuid + msg)로 충분하다 — 값은 영수증에 있다.
+    receipt.msg = f"Banned address: {', '.join(hit)}"
+    logger.warning(f"[BANNED_ADDRESS] {receipt.uuid} {', '.join(hit)}")
     raise_error(sess, receipt, ValueError(receipt.msg))
 
 
