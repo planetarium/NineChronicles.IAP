@@ -107,6 +107,23 @@ class Settings(BaseSettings):
     require_requester_auth_for_purchase_signal: bool = False
     require_requester_auth_for_lookup: bool = False
 
+    # 운영 차단 목록 — 구매 계열(/request·/free·/mileage)에서 agent 또는 avatar 가 여기 있으면
+    #   지급·마일리지 처리 전에 INVALID 로 닫는다(로그 `[BANNED_ADDRESS]`). 쉼표·공백 구분, 대소문자·0x 무관.
+    #   env `API_BANNED_ADDRESSES`. 비우면 아무도 막지 않는다.
+    banned_addresses: str = ""
+
+    @property
+    def banned_address_set(self) -> frozenset:
+        out = set()
+        for raw in self.banned_addresses.replace(";", ",").replace("\n", ",").replace(" ", ",").split(","):
+            a = raw.strip().lower()
+            if not a:
+                continue
+            if not a.startswith("0x"):
+                a = "0x" + a
+            out.add(a)
+        return frozenset(out)
+
     # /docs·/redoc·/openapi.json 노출. None 이면 운영(PROD_STAGES)은 끄고 그 밖은 켠다.
     expose_api_docs: Optional[bool] = None
 
