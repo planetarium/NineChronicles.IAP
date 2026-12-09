@@ -727,3 +727,19 @@ def test_no_ban_list_passes(purchase_api, monkeypatch, node, worker):
     receipt = call_free(purchase_api, sess, free_schema(BANNED_AGENT, AVATAR))
 
     assert receipt.status == ReceiptStatus.VALID
+
+
+def test_request_does_not_apply_ban_list(purchase_api, banned, worker):
+    """유료 결제(/request)는 차단 목록과 무관하다 — 스토어 검증 단계로 넘어간다(2026-12-09 운영 결정)."""
+    sess = FakeSession(None, make_product(ProductType.IAP))
+
+    try:
+        purchase_api.request_product(
+            request_schema(BANNED_AGENT, AVATAR),
+            x_iap_packagename=PackageName.NINE_CHRONICLES_M,
+            sess=sess,
+        )
+    except Exception:  # noqa: BLE001 — 스토어 검증 등 이후 단계의 실패는 이 시험의 관심 밖
+        pass
+
+    assert all(not (r.msg or "").startswith("Banned address") for r in sess.receipts())

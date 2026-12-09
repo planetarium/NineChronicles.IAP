@@ -103,14 +103,14 @@ def reject_malformed_address(sess, receipt: Receipt) -> None:
         receipt.msg = f"Invalid address format: {', '.join(bad)}"
         # 로그는 raise_error 가 남기는 한 줄(영수증 uuid + msg)로 충분하다 — 값은 영수증에 있다.
         raise_error(sess, receipt, ValueError(receipt.msg))
-    reject_banned_address(sess, receipt)
 
 
 def reject_banned_address(sess, receipt: Receipt) -> None:
     """운영 차단 목록(`API_BANNED_ADDRESSES`)의 agent/avatar 면 지급·마일리지 처리 **전에** INVALID 로 닫는다.
 
-    2026-12-07 마일리지 탈취 뒤에도 같은 agent 가 주입 문자열로 구매 API 를 계속 두드렸다(12/8).
-    스토어 결제(/request)는 확인(acknowledge) 전에 닫히므로 스토어가 자동 환불한다.
+    2026-12-07 마일리지 탈취 뒤에도 같은 agent 가 구매 API 를 계속 두드렸다(12/8).
+    무료(/free)·마일리지(/mileage)에서만 부른다 — 유료 결제(/request)는 스토어 영수증으로 실제 결제가
+    확인된 것만 지급하므로 막지 않는다(운영 결정 2026-12-09).
     """
     banned = config.banned_address_set
     if not banned:
@@ -1354,6 +1354,7 @@ def free_product(
 
     # Validation
     reject_malformed_address(sess, receipt)
+    reject_banned_address(sess, receipt)
     if not product:
         receipt.status = ReceiptStatus.INVALID
         receipt.msg = f"Product {receipt_data.sku} not exists or inactive"
@@ -1498,6 +1499,7 @@ def mileage_product(
 
     # Validation
     reject_malformed_address(sess, receipt)
+    reject_banned_address(sess, receipt)
     if not product:
         receipt.status = ReceiptStatus.INVALID
         receipt.msg = f"Product {receipt_data.sku} not exists or inactive"
