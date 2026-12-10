@@ -152,7 +152,9 @@ def client(db_session, v8_config, fake_sales):
                            processed_at=datetime.now(timezone.utc)))
     db_session.commit()
     try:
-        with patch("app.api.purchase.send_to_worker", return_value="task-1") as send:
+        # 무료·마일리지 상품은 지급 전에 노드로 아바타 소유를 확인한다(IAP#511) — 시험은 본인 소유로 답한다.
+        with patch("app.api.purchase.send_to_worker", return_value="task-1") as send, \
+                patch("app.api.purchase.verify_avatar_owner_of", return_value=None):
             c = TestClient(app)
             c.send_mock = send
             yield c
