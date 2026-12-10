@@ -16,9 +16,10 @@ agent `0xx'y`)로 IAP API 를 두드렸다. 가짜 아바타로 마일리지 구
    노드 조회가 실패하면 차감하지 않는다.
 4. /free·/mileage 는 소유 확인을 시간·잔액·한도·레벨 검사보다 **먼저** 한다 — 없는 아바타가
    REQUIRED_LEVEL·NOT_ENOUGH_MILEAGE 같은 정상 거절로 보이지 않게(2026-12).
-5. /free·/mileage 에서 요청 자체가 가짜인 거절(주소 형식·차단 목록·운영망 TEST 스토어·아바타 없음/
-   남의 아바타)은 영수증을 만들지 않고 `[태그] fake_request …` 한 줄 로그만 남긴다. 정상 유저가
-   겪는 거절(시간·한도·레벨·잔액, 노드 조회 실패)은 영수증을 남긴다.
+5. /free·/mileage 에서 요청 자체가 가짜인 거절(주소 형식·agent 에서 유도되지 않은 아바타 주소·
+   차단 목록·운영망 TEST 스토어·남의 아바타)은 영수증을 만들지 않고 `[태그] fake_request …` 한 줄
+   로그만 남긴다. 정상 유저가 겪을 수 있는 거절(시간·한도·레벨·잔액, 상품 없음, 아바타 없음,
+   노드 조회 실패)은 영수증을 남긴다.
 6. 레벨 조회가 실패하면 AvatarLevel 캐시에 level=-1 행을 만들지 않는다.
 
 실행: 리포 루트에서 `PYTHONPATH=apps/api:apps/shared pytest tests/api/test_address_validation.py`
@@ -49,8 +50,10 @@ from shared.schemas.receipt import FreeReceiptSchema, ReceiptSchema
 API_ROOT = os.path.join(os.path.dirname(__file__), "..", "..", "apps", "api")
 
 AGENT = "0x12345678901234567890123456789012345678ab"
-AVATAR = "0x0987654321098765432109876543210987654321"
+# AGENT 의 아바타 슬롯 0 주소(lib9c `avatar-state-0` 유도) — /free·/mileage 는 유도 관계부터 본다.
+AVATAR = "0x1a3e21fd1332f3b17602bb291a4cbed4ff05e6f1"
 OTHER_AGENT = "0x1111111111111111111111111111111111111111"
+DERIVED_SLOT_2 = "0xb7662e3e64bdfb478f251516a1b1f406e13613a2"  # AGENT 의 슬롯 2 아바타
 PLANET = PlanetID.ODIN_INTERNAL  # config.gql_url_map 기본값에 있는 플래닛
 
 # 12/7 실제로 들어온 값들
@@ -235,12 +238,14 @@ def assert_no_receipt(sess):
     assert sess.commits == 0
 
 
-# 소유 확인에서 "가짜 요청"(영수증 없음)과 "노드 조회 실패"(영수증 남김)를 가른다.
+# 소유 확인에서 "가짜 요청"(남의 아바타 — 영수증 없음)과 정상 유저일 수 있는 거절(아바타 없음·
+#   노드 조회 실패 — 영수증 남김)을 가른다. 헤드리스는 "없음"과 리졸버 오류·뒤처진 노드를 같은
+#   `avatar: null` + errors 로 준다.
 FAKE_AVATAR_REPLIES = [
-    pytest.param(avatar_response(None), id="avatar-not-on-chain"),
     pytest.param(avatar_response(OTHER_AGENT), id="avatar-of-other-agent"),
 ]
 NODE_FAILURE_REPLIES = [
+    pytest.param(avatar_response(None), id="avatar-null-with-errors"),
     pytest.param(requests.ConnectionError("node down"), id="node-unreachable"),
     pytest.param(FakeResponse({"message": "bad gateway"}, 502), id="node-502"),
     pytest.param(FakeResponse({"data": None}), id="node-no-data"),
@@ -325,7 +330,7 @@ def test_mileage_rejects_malformed_address_before_deducting(
 def test_mileage_rejects_fake_avatar_without_receipt(
     purchase_api, mileage_setup, node, worker, reply
 ):
-    """없는 아바타·남의 아바타는 가짜 요청 — 차감 없이, 영수증도 만들지 않고 태그 로그만 남긴다."""
+    """남의 아바타는 가짜 요청 — 차감 없이, 영수증도 만들지 않고 태그 로그만 남긴다."""
     product, wallet = mileage_setup
     node.reply = reply
     sess = FakeSession(product)
@@ -347,19 +352,20 @@ def test_mileage_rejects_fake_avatar_without_receipt(
 def test_mileage_node_failure_rejects_with_receipt(
     purchase_api, mileage_setup, node, worker, reply
 ):
-    """노드 조회 실패는 지금처럼 거절(차감 없음)하되 우리 쪽 장애일 수 있어 INVALID 영수증을 남긴다."""
+    """아바타 없음(null)·노드 조회 실패는 지금처럼 거절(차감 없음)하되 정상 유저·우리 쪽 장애일 수
+    있어 INVALID 영수증을 남긴다."""
     product, wallet = mileage_setup
     node.reply = reply
     sess = FakeSession(product)
 
     with structlog.testing.capture_logs() as logs, pytest.raises(
-        ValueError, match="Avatar lookup failed"
+        ValueError, match="Avatar lookup failed|Avatar not found"
     ):
         call_mileage(purchase_api, sess, free_schema())
 
     receipt = sess.receipts()[0]
     assert receipt.status == ReceiptStatus.INVALID
-    assert receipt.msg.startswith("Avatar lookup failed")
+    assert receipt.msg.startswith(("Avatar lookup failed", "Avatar not found"))
     assert fake_request_logs(logs, "MILEAGE_AVATAR_REJECTED") == []
     assert any(x["event"].startswith("[MILEAGE_AVATAR_REJECTED] ") for x in logs)
     assert wallet.mileage == 500
@@ -431,7 +437,8 @@ def test_mileage_fake_avatar_rejected_before_balance(
     purchase_api, monkeypatch, node, worker
 ):
     """가짜 agent 는 잔액이 0 이다. 잔액 검사가 먼저면 NOT_ENOUGH_MILEAGE 로 정상 거절처럼 보이고
-    `get_mileage` 가 그 agent 의 Mileage 행까지 만든다 — 소유 확인에서 먼저 끊는다."""
+    `get_mileage` 가 그 agent 의 Mileage 행까지 만든다 — 소유 확인에서 먼저 끊는다.
+    (없는 아바타는 영수증을 남기지만 잔액 조회 전에 끝난다.)"""
     product = make_product(ProductType.MILEAGE, mileage_price=160)
     looked_up = []
     monkeypatch.setattr(
@@ -445,7 +452,7 @@ def test_mileage_fake_avatar_rejected_before_balance(
     with pytest.raises(ValueError, match="Avatar not found"):
         call_mileage(purchase_api, sess, free_schema())
 
-    assert_no_receipt(sess)
+    assert sess.receipts()[0].status == ReceiptStatus.INVALID
     assert looked_up == []
     assert worker == []
 
@@ -518,7 +525,7 @@ def call_free(purchase_api, sess, schema):
 @pytest.mark.parametrize("reply", FAKE_AVATAR_REPLIES)
 def test_free_rejects_fake_avatar_without_receipt(purchase_api, node, worker, reply):
     """남의 agent 로 무료 상품을 받아 내 아바타로 보내는 길(12/7 `/mileage` 와 같은 구조)을 막는다.
-    없는 아바타·남의 아바타는 가짜 요청이라 영수증을 만들지 않는다."""
+    남의 아바타는 가짜 요청이라 영수증을 만들지 않는다."""
     node.reply = reply
     sess = FakeSession(make_product(ProductType.FREE))
 
@@ -536,26 +543,31 @@ def test_free_node_failure_rejects_with_receipt(purchase_api, node, worker, repl
     node.reply = reply
     sess = FakeSession(make_product(ProductType.FREE))
 
-    with pytest.raises(ValueError, match="Avatar lookup failed"):
+    with structlog.testing.capture_logs() as logs, pytest.raises(
+        ValueError, match="Avatar lookup failed|Avatar not found"
+    ):
         call_free(purchase_api, sess, free_schema())
 
     receipt = sess.receipts()[0]
     assert receipt.status == ReceiptStatus.INVALID
-    assert receipt.msg.startswith("Avatar lookup failed")
+    assert receipt.msg.startswith(("Avatar lookup failed", "Avatar not found"))
+    assert fake_request_logs(logs, "FREE_AVATAR_REJECTED") == []
+    assert any(x["event"].startswith("[FREE_AVATAR_REJECTED] ") for x in logs)
     assert worker == []
     assert len(node.calls) == 1
 
 
 def test_free_fake_avatar_is_not_reported_as_required_level(purchase_api, node, worker):
     """예전엔 레벨 검사가 먼저라 없는 아바타가 레벨 -1 → REQUIRED_LEVEL 로 닫혔고 AvatarLevel(-1)
-    행까지 남았다. 소유 확인에서 먼저 끊고 레벨 조회는 하지 않는다."""
+    행까지 남았다. 소유 확인에서 먼저 끊고(INVALID) 레벨 조회는 하지 않는다."""
     node.reply = avatar_response(None)
     sess = FakeSession(make_product(ProductType.FREE, required_level=50))
 
     with pytest.raises(ValueError, match="Avatar not found"):
         call_free(purchase_api, sess, free_schema())
 
-    assert_no_receipt(sess)
+    assert [r.status for r in sess.receipts()] == [ReceiptStatus.INVALID]
+    assert [x for x in sess.added if isinstance(x, AvatarLevel)] == []
     assert len(node.calls) == 1  # 소유 질의 한 번 — 레벨 질의는 없다
     assert "agentAddress" in node.calls[0]["json"]["query"]
 
@@ -824,11 +836,12 @@ def test_required_level_query_uses_variables(purchase_api, node):
 
 
 BANNED_AGENT = "0x6962bc1aE50a1D541Dd0fE6F732A35A9A1A73f23"
+BANNED_AVATAR = "0x9DE3B83C88089073176FB36642A0459CE26DB9D3"  # BANNED_AGENT 의 슬롯 0 아바타
 
 
 @pytest.fixture
 def banned(monkeypatch, purchase_api):
-    monkeypatch.setattr(purchase_api.config, "banned_addresses", f" {BANNED_AGENT.lower()} , 9DE3B83C88089073176FB36642A0459CE26DB9D3 ")
+    monkeypatch.setattr(purchase_api.config, "banned_addresses", f" {BANNED_AGENT.lower()} , {BANNED_AVATAR[2:]} ")
     return purchase_api.config
 
 
@@ -839,17 +852,21 @@ def test_banned_address_set_normalizes(banned):
 
 
 @pytest.mark.parametrize(
-    "agent, avatar",
+    "ban_list, expected",
     [
-        pytest.param(BANNED_AGENT, AVATAR, id="banned-agent"),
-        pytest.param(AGENT, "0x9DE3B83C88089073176FB36642A0459CE26DB9D3", id="banned-avatar"),
+        pytest.param(BANNED_AGENT, "agent_addr", id="banned-agent"),
+        pytest.param(BANNED_AVATAR, "avatar_addr", id="banned-avatar"),
     ],
 )
-def test_free_rejects_banned_address_before_node(purchase_api, banned, node, worker, agent, avatar):
+def test_free_rejects_banned_address_before_node(
+    purchase_api, monkeypatch, node, worker, ban_list, expected
+):
+    monkeypatch.setattr(purchase_api.config, "banned_addresses", ban_list)
     sess = FakeSession(make_product(ProductType.FREE))
+    agent, avatar = BANNED_AGENT, BANNED_AVATAR  # 유도 관계가 맞는 쌍 — 차단 목록만 걸린다
 
     with structlog.testing.capture_logs() as logs, pytest.raises(
-        ValueError, match="^Banned address"
+        ValueError, match=f"^Banned address: {expected}$"
     ):
         call_free(purchase_api, sess, free_schema(agent, avatar))
 
@@ -864,7 +881,7 @@ def test_mileage_rejects_banned_agent_without_deducting(purchase_api, banned, mi
     sess = FakeSession(product)
 
     with pytest.raises(ValueError, match="^Banned address"):
-        call_mileage(purchase_api, sess, free_schema(BANNED_AGENT, AVATAR))
+        call_mileage(purchase_api, sess, free_schema(BANNED_AGENT, BANNED_AVATAR))
 
     assert_no_receipt(sess)
     assert wallet.mileage == 500
@@ -877,7 +894,7 @@ def test_no_ban_list_passes(purchase_api, monkeypatch, node, worker):
     node.reply = avatar_response(BANNED_AGENT)
     sess = FakeSession(make_product(ProductType.FREE))
 
-    receipt = call_free(purchase_api, sess, free_schema(BANNED_AGENT, AVATAR))
+    receipt = call_free(purchase_api, sess, free_schema(BANNED_AGENT, BANNED_AVATAR))
 
     assert receipt.status == ReceiptStatus.VALID
 
@@ -888,7 +905,7 @@ def test_request_does_not_apply_ban_list(purchase_api, banned, worker):
 
     try:
         purchase_api.request_product(
-            request_schema(BANNED_AGENT, AVATAR),
+            request_schema(BANNED_AGENT, BANNED_AVATAR),
             x_iap_packagename=PackageName.NINE_CHRONICLES_M,
             sess=sess,
         )
@@ -969,7 +986,7 @@ def test_fake_request_log_has_client_ip_via_route(purchase_api, monkeypatch, nod
     app.include_router(purchase_api.router)
     sess = FakeSession(make_product(ProductType.FREE))
     app.dependency_overrides[purchase_api.session] = lambda: sess
-    node.reply = avatar_response(None)
+    node.reply = avatar_response(OTHER_AGENT)
 
     with structlog.testing.capture_logs() as logs, pytest.raises(ValueError):
         TestClient(app).post(
@@ -1039,3 +1056,205 @@ def test_required_level_success_updates_cache(purchase_api, node):
     assert purchase_api.check_required_level(sess, receipt, product) is receipt
     assert cached.level == 7
     assert receipt.status != ReceiptStatus.REQUIRED_LEVEL
+
+
+# ---------------------------------------------------------------- 아바타 주소 유도 관계
+
+
+@pytest.mark.parametrize("endpoint", ["free", "mileage"])
+@pytest.mark.parametrize(
+    "agent, avatar",
+    [
+        pytest.param(OTHER_AGENT, "0x" + "2" * 40, id="fake-pair"),
+        pytest.param(AGENT, BANNED_AVATAR, id="avatar-of-other-agent"),
+    ],
+)
+def test_not_derived_avatar_rejected_before_node(
+    purchase_api, mileage_setup, node, worker, endpoint, agent, avatar
+):
+    """agent 에서 유도되지 않은 아바타 주소는 노드 조회 없이 가짜 요청으로 닫는다."""
+    product = (
+        mileage_setup[0] if endpoint == "mileage" else make_product(ProductType.FREE)
+    )
+    sess = FakeSession(product)
+    call = call_mileage if endpoint == "mileage" else call_free
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(
+        ValueError, match="not derived"
+    ):
+        call(purchase_api, sess, free_schema(agent, avatar))
+
+    assert_no_receipt(sess)
+    lines = fake_request_logs(logs, "AVATAR_NOT_DERIVED")
+    assert len(lines) == 1
+    assert f"endpoint=/purchase/{endpoint}" in lines[0]
+    assert node.calls == []
+    assert worker == []
+    assert mileage_setup[1].mileage == 500
+
+
+def test_derived_but_missing_avatar_still_checks_node(purchase_api, node, worker):
+    """유도 관계가 맞아도 아바타가 아직 없을 수 있다 — 노드 소유 확인은 그대로 한다."""
+    node.reply = avatar_response(None)
+    sess = FakeSession(make_product(ProductType.FREE))
+
+    with pytest.raises(ValueError, match="Avatar not found"):
+        call_free(purchase_api, sess, free_schema(AGENT, DERIVED_SLOT_2))
+
+    assert [r.status for r in sess.receipts()] == [ReceiptStatus.INVALID]
+    assert len(node.calls) == 1
+
+
+def test_request_not_derived_avatar_only_warns(purchase_api, monkeypatch, worker):
+    """유료 결제(/request)는 유도 관계가 틀려도 막지 않고 관찰용 경고만 남긴다."""
+    reached = []
+    monkeypatch.setattr(
+        purchase_api,
+        "check_required_level",
+        lambda *_a, **_kw: reached.append(1) or (_ for _ in ()).throw(RuntimeError("reached-grant")),
+    )
+    monkeypatch.setattr(purchase_api.config, "stage", "internal")
+    sess = FakeSession(None, make_product(ProductType.IAP))
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(Exception):
+        purchase_api.request_product(
+            request_schema(OTHER_AGENT, AVATAR),
+            x_iap_packagename=PackageName.NINE_CHRONICLES_M,
+            sess=sess,
+        )
+
+    assert any(x["event"].startswith("[REQUEST_AVATAR_NOT_DERIVED] ") for x in logs)
+    assert all(r.status != ReceiptStatus.INVALID or "derived" not in (r.msg or "") for r in sess.receipts())
+
+
+def test_request_derived_avatar_no_warning(purchase_api, monkeypatch, worker):
+    monkeypatch.setattr(purchase_api.config, "stage", "internal")
+    sess = FakeSession(None, make_product(ProductType.IAP))
+
+    with structlog.testing.capture_logs() as logs:
+        try:
+            purchase_api.request_product(
+                request_schema(AGENT, AVATAR),
+                x_iap_packagename=PackageName.NINE_CHRONICLES_M,
+                sess=sess,
+            )
+        except Exception:  # noqa: BLE001 — 이후 단계 실패는 관심 밖
+            pass
+
+    assert not any(x["event"].startswith("[REQUEST_AVATAR_NOT_DERIVED]") for x in logs)
+
+
+
+# ---------------------------------------------------------------- 요청 IP 추출
+
+
+class _Client:
+    host = "10.42.0.9"
+
+
+class _FakeRequest:
+    def __init__(self, headers, client=_Client()):
+        self.headers = {k.lower(): v for k, v in headers.items()}
+        self.client = client
+
+
+@pytest.mark.parametrize(
+    "headers, expected",
+    [
+        pytest.param({"X-Forwarded-For": "203.0.113.7"}, "203.0.113.7", id="xff-one"),
+        pytest.param(
+            {"X-Forwarded-For": "1.1.1.1, 2.2.2.2, 3.3.3.3, 203.0.113.7"},
+            "2.2.2.2,3.3.3.3,203.0.113.7",
+            id="xff-keeps-rightmost",
+        ),
+        pytest.param(
+            {"X-Forwarded-For": "1.1.1.1," * 200 + "203.0.113.7"},
+            "1.1.1.1,1.1.1.1,203.0.113.7",
+            id="xff-padded-left",
+        ),
+        pytest.param(
+            {"X-Forwarded-For": "x" * 500 + ", 203.0.113.7"},
+            "x" * 45 + ",203.0.113.7",
+            id="xff-long-hop-cut",
+        ),
+        pytest.param({"X-Real-IP": " 198.51.100.4 "}, "198.51.100.4", id="x-real-ip"),
+        pytest.param({}, "10.42.0.9", id="peer"),
+    ],
+)
+def test_request_client_ip(purchase_api, headers, expected):
+    assert purchase_api.request_client_ip(_FakeRequest(headers)) == expected
+
+
+def test_request_client_ip_without_request(purchase_api):
+    assert purchase_api.request_client_ip(None) is None
+    assert purchase_api.request_client_ip(_FakeRequest({}, client=None)) is None
+
+
+def test_padded_xff_keeps_real_ip_in_log_line(purchase_api, node):
+    """왼쪽을 길게 채운 X-Forwarded-For 가 로그의 실제(오른쪽) 주소를 밀어내지 못한다."""
+    sess = FakeSession(make_product(ProductType.FREE))
+    request = _FakeRequest({"X-Forwarded-For": "1.1.1.1," * 50 + "203.0.113.7"})
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(ValueError):
+        purchase_api.free_product(
+            free_schema(OTHER_AGENT, AVATAR),
+            x_iap_packagename=PackageName.NINE_CHRONICLES_M,
+            sess=sess,
+            request=request,
+        )
+
+    (line,) = fake_request_logs(logs, "AVATAR_NOT_DERIVED")
+    assert line.endswith(",203.0.113.7")
+
+
+# ---------------------------------------------------------------- 엔드포인트 수준 레벨 조회 실패
+
+
+def test_free_level_lookup_failure_keeps_receipt_without_cache(purchase_api, node, worker):
+    """소유 확인은 됐는데 레벨 질의만 실패하면 REQUIRED_LEVEL 영수증은 남고 AvatarLevel 은 없다."""
+    node.reply = owner_then_level(None)
+    sess = FakeSession(make_product(ProductType.FREE, required_level=50), None)
+
+    with pytest.raises(ValueError, match="Avatar level -1"):
+        call_free(purchase_api, sess, free_schema())
+
+    receipts = {id(r): r for r in sess.receipts()}.values()  # 같은 영수증을 여러 번 add 한다
+    assert [r.status for r in receipts] == [ReceiptStatus.REQUIRED_LEVEL]
+    assert [x for x in sess.added if isinstance(x, AvatarLevel)] == []
+    assert worker == []
+
+
+# ---------------------------------------------------------------- 상품 없음 (영수증 유지)
+
+
+def test_free_missing_product_keeps_receipt(purchase_api, node, worker):
+    """상품 없음은 오래된 상품 목록을 가진 정상 클라이언트도 겪는다 — 지금처럼 INVALID 영수증을 남긴다."""
+    sess = FakeSession(None)
+
+    with pytest.raises(ValueError, match="not found or inactive"):
+        call_free(purchase_api, sess, free_schema())
+
+    assert [r.status for r in sess.receipts()] == [ReceiptStatus.INVALID]
+    assert node.calls == []
+
+
+# ---------------------------------------------------------------- 실제 세션 (Postgres, CI)
+
+
+@pytest.mark.parametrize("endpoint", ["free_product", "mileage_product"])
+def test_fake_request_leaves_session_clean(purchase_api, db_session, node, worker, endpoint):
+    """FakeSession 은 add/commit 호출만 센다. 실제 Session 에서도 가짜 거절 뒤 세션에 들어간 것
+    (autoflush·cascade 포함)과 저장된 영수증이 없는지 본다."""
+    from sqlalchemy import func, select
+
+    before = db_session.scalar(select(func.count(Receipt.id)))
+    with pytest.raises(ValueError, match="not derived"):
+        getattr(purchase_api, endpoint)(
+            free_schema(OTHER_AGENT, AVATAR),
+            x_iap_packagename=PackageName.NINE_CHRONICLES_M,
+            sess=db_session,
+        )
+
+    assert not db_session.new and not db_session.dirty
+    assert db_session.scalar(select(func.count(Receipt.id))) == before
+    assert node.calls == []

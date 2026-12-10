@@ -33,7 +33,12 @@ from shared.schemas.receipt import (
     ReceiptSchema,
     SimpleReceiptSchema,
 )
-from shared.utils.address import format_addr, is_valid_address, short_addr
+from shared.utils.address import (
+    format_addr,
+    is_derived_avatar,
+    is_valid_address,
+    short_addr,
+)
 from shared.utils.apple import get_jwt
 from shared.validator.apple import validate_apple
 from shared.validator.common import get_order_data
@@ -155,20 +160,22 @@ def reject_test_store_on_prod(sess, receipt: Receipt) -> None:
 # 무인증 `/free`·`/mileage` 로 형식만 맞는 가짜 주소·운영망 TEST 스토어 요청이 들어온다(2026-12).
 # 이런 요청은 결제도, 유저도 없다 — 영수증 행을 만들면 거절될 때마다 DB 에 행이 쌓이고(그 자체가
 # 공격 수단이 된다), 정상 유저의 거절(레벨·한도 등)과 섞여 보안 리포트에서 가려내기 어렵다.
-# 그래서 "요청 자체가 가짜인" 거절(주소 형식·차단 목록·TEST 스토어·아바타 없음/남의 아바타)은
-# 영수증을 만들지 않고 한 줄 로그로만 남긴다. 줄마다 `fake_request` 표지가 있어 로그로 셀 수 있다.
+# 그래서 "요청 자체가 가짜인" 거절(주소 형식·agent 에서 유도되지 않은 아바타 주소·차단 목록·
+# TEST 스토어·남의 아바타)은 영수증을 만들지 않고 한 줄 로그로만 남긴다. 줄마다 `fake_request` 표지가 있어 로그로 셀 수 있다.
 # 정상 유저가 겪을 수 있는 거절(TIME_LIMIT·PURCHASE_LIMIT·REQUIRED_LEVEL·NOT_ENOUGH_MILEAGE,
-# 상품 없음, 노드 조회 실패)은 지금처럼 영수증을 남긴다.
+# 상품 없음, 아바타 없음, 노드 조회 실패)은 지금처럼 영수증을 남긴다.
 
 FAKE_REQUEST_MARK = "fake_request"
 FREE_ENDPOINT = "/purchase/free"
 MILEAGE_ENDPOINT = "/purchase/mileage"
 TAG_MALFORMED_ADDRESS = "MALFORMED_ADDRESS"
+TAG_AVATAR_NOT_DERIVED = "AVATAR_NOT_DERIVED"
 TAG_BANNED_ADDRESS = "BANNED_ADDRESS"
 TAG_TEST_STORE = "TEST_STORE_REJECTED"
 # 소유 확인 실패 중 노드 조회 자체가 실패한 경우의 사유 머리말(verify_avatar_owner_of 참고).
 #   이건 우리 쪽 장애일 수 있어 가짜 요청으로 치지 않는다 — 영수증을 남긴다.
 AVATAR_LOOKUP_FAILED = "Avatar lookup failed"
+AVATAR_NOT_OWNED = "Avatar is not owned by agent"
 _LOG_VALUE_MAX = 128
 
 
@@ -180,15 +187,24 @@ def _log_value(value) -> str:
     return s.encode("unicode_escape").decode("ascii").replace(" ", "\\x20") or "-"
 
 
+# X-Forwarded-For 는 오른쪽 끝이 인그레스가 붙인(믿을 수 있는) 값이고 왼쪽은 클라이언트가 넣을 수 있다.
+#   왼쪽을 길게 채워 실제 주소를 밀어내지 못하게 오른쪽 몇 개만, 한 칸씩 잘라 남긴다.
+_XFF_KEEP_HOPS = 3
+_IP_HOP_MAX = 45  # IPv6 최대 표기 길이
+
+
 def request_client_ip(request: Optional[Request]) -> Optional[str]:
-    """요청 IP. 인그레스 뒤라 `X-Forwarded-For`(사슬 전체)를 우선 쓴다 — 맨 앞 값은 클라이언트가
-    넣을 수 있으니 참고용이다. 없으면 `X-Real-IP`, 그다음 소켓 상대 주소."""
+    """요청 IP. `X-Forwarded-For` 오른쪽 끝 몇 개(쉼표 연결) → `X-Real-IP` → 소켓 상대 주소 순."""
     if request is None:
         return None
-    for header in ("x-forwarded-for", "x-real-ip"):
-        value = request.headers.get(header)
-        if value:
-            return value.replace(" ", "")
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        hops = [h.strip()[:_IP_HOP_MAX] for h in xff.split(",") if h.strip()]
+        if hops:
+            return ",".join(hops[-_XFF_KEEP_HOPS:])
+    real = request.headers.get("x-real-ip")
+    if real and real.strip():
+        return real.strip()[:_IP_HOP_MAX]
     return request.client.host if request.client else None
 
 
@@ -223,6 +239,16 @@ def screen_fake_request(
             f"Invalid address format: {', '.join(bad)}",
             client_ip,
         )
+    # 아바타 주소는 agent 주소에서 유도된다(슬롯 0~2). 노드 없이 가짜 주소쌍을 거른다 — 맞더라도
+    #   아바타가 아직 없을 수 있어서 노드 소유 확인은 뒤에 그대로 한다.
+    if not is_derived_avatar(receipt.agent_addr, receipt.avatar_addr):
+        reject_fake_request(
+            TAG_AVATAR_NOT_DERIVED,
+            endpoint,
+            receipt,
+            "Avatar address is not derived from agent address",
+            client_ip,
+        )
     hit = banned_address_fields(receipt)
     if hit:
         reject_fake_request(
@@ -248,25 +274,27 @@ def check_avatar_owner_before_receipt(
 ) -> None:
     """지급 대상 아바타가 체인에 있고 이 agent 소유인지 영수증 저장 **전에** 확인한다.
 
-    - 아바타 없음·남의 아바타 → 가짜 요청: 영수증 없이 `[{tag}] fake_request …` 로그만 남기고 거절.
-    - 노드 조회 실패 → 지금처럼 거절하되(확인 못 한 채 지급·차감하지 않는다) 우리 쪽 장애일 수 있어
-      INVALID 영수증을 남긴다.
+    - 남의 아바타 → 가짜 요청: 영수증 없이 `[{tag}] fake_request …` 로그만 남기고 거절.
+    - 아바타 없음 → INVALID 영수증을 남기고 거절. 헤드리스는 "없음"과 리졸버 오류·뒤처진 노드(막
+      만든 아바타가 아직 안 보임)를 같은 `avatar: null` 로 준다 — 정상 유저일 수 있다. 유도 관계가
+      틀린 가짜 주소쌍은 이 앞 `screen_fake_request` 가 노드 없이 이미 걸렀다.
+    - 노드 조회 실패 → 지금처럼 거절하되(확인 못 한 채 지급·차감하지 않는다) INVALID 영수증을 남긴다.
     """
     owner_error = verify_avatar_owner(receipt)
     if not owner_error:
         return
-    if not owner_error.startswith(AVATAR_LOOKUP_FAILED):
+    if owner_error == AVATAR_NOT_OWNED:
         reject_fake_request(tag, endpoint, receipt, owner_error, client_ip)
     receipt.status = ReceiptStatus.INVALID
     receipt.msg = owner_error
     sess.add(receipt)
     sess.commit()
-    sess.refresh(receipt)
+    sess.refresh(receipt)  # 로그에 uuid 를 남기려고 먼저 저장한다
     logger.warning(
         f"[{tag}] {receipt.uuid} :: {owner_error} :: "
         f"agent={receipt.agent_addr} avatar={receipt.avatar_addr}"
     )
-    raise_error(sess, receipt, ValueError(owner_error))
+    raise ValueError(owner_error)
 
 
 # 헤드리스 GraphQL 질의. 주소는 문자열에 끼우지 않고 variables 로 넘긴다 — 예전엔 f-string 으로
@@ -321,7 +349,7 @@ def verify_avatar_owner_of(planet_id, agent_addr: str, avatar_addr: str) -> Opti
         return "Avatar not found on chain"
     owner = avatar.get("agentAddress") if isinstance(avatar, dict) else None
     if not owner or owner.lower() != agent_addr.lower():
-        return "Avatar is not owned by agent"
+        return AVATAR_NOT_OWNED
     return None
 
 
@@ -903,6 +931,13 @@ def request_product(
     # 스토어 검증(= Google 일반 상품 ack) 전에 끊는다 — 확정 안 된 결제는 스토어가 자동환불한다.
     reject_malformed_address(sess, receipt)
     reject_test_store_on_prod(sess, receipt)
+    # 유료 결제는 스토어 영수증으로 결제가 확인된 것만 지급하므로 막지 않는다 — 관찰용 경고만.
+    if not is_derived_avatar(receipt.agent_addr, receipt.avatar_addr):
+        logger.warning(
+            f"[REQUEST_AVATAR_NOT_DERIVED] {receipt.uuid} :: "
+            f"agent={receipt.agent_addr} avatar={receipt.avatar_addr} "
+            f"store={getattr(receipt.store, 'name', receipt.store)}"
+        )
 
     if receipt_data.store not in (Store.APPLE, Store.APPLE_TEST, Store.WEB, Store.WEB_TEST) and not product:
         receipt.status = ReceiptStatus.INVALID
@@ -1362,7 +1397,7 @@ def request_product(
                 #   재진입 시 200 VALID → 클라 consume → 돈만 내고 끝났다(중복 구매 사례).
                 logger.error(
                     f"[SP_REJECTED_BEFORE_GRANT] {receipt.uuid} :: "
-                    f"status={resp.status_code} store={receipt.store.name}"
+                    f"status={resp.status_code} store={getattr(receipt.store, 'name', receipt.store)}"
                 )
                 receipt.status = ReceiptStatus.INVALID
                 raise_error(sess, receipt, ValueError(msg))
@@ -1438,6 +1473,7 @@ def free_product(
     ] = PackageName.NINE_CHRONICLES_M,
     authorization: Annotated[Optional[str], Header()] = None,
     sess=Depends(session),
+    # FastAPI 는 타입이 `Request` 인 것으로 주입한다 — `Optional[Request]` 로 바꾸면 주입되지 않는다.
     request: Request = None,
 ):
     """
@@ -1581,6 +1617,7 @@ def mileage_product(
     ] = PackageName.NINE_CHRONICLES_M,
     authorization: Annotated[Optional[str], Header()] = None,
     sess=Depends(session),
+    # FastAPI 는 타입이 `Request` 인 것으로 주입한다 — `Optional[Request]` 로 바꾸면 주입되지 않는다.
     request: Request = None,
 ):
     """
