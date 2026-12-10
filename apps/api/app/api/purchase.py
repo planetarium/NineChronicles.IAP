@@ -85,6 +85,9 @@ logger = structlog.get_logger(__name__)
 
 
 def raise_error(sess, receipt: Receipt, e: Exception):
+    # V8 웹훅 지급 중이면 거절 상태를 커밋하기 전에 이벤트 선점이 아직 내 것인지 확인한다 — 유예가 지나 다른 처리기가
+    #   넘겨받았으면 아무것도 쓰지 않고 V8DeliveryInProgress(웹훅 503). 그 영수증은 넘겨받은 처리기가 이어 간다.
+    _check_v8_claim(sess, receipt, (getattr(sess, "info", None) or {}).get(V8_DELIVERY_SESSION_KEY))
     sess.add(receipt)
     sess.commit()
     logger.error(f"[{receipt.uuid}] :: {e}")
@@ -811,6 +814,9 @@ V8_CLAIM_PREFIX = "delivering:"
 #: 선점이 이보다 오래되면 처리기가 죽은 것으로 보고 다른 처리기가 가져간다. 영수증 저장부터 발행 표시까지는 몇 초다
 #:   (레벨 조회 1초·DB 몇 번). 가져간 뒤에도 앞 처리기는 발행 직전 확인에서 멈추므로 짧아도 이중 지급은 없다.
 V8_CLAIM_GRACE_SECONDS = 120
+#: `_request_product` 가 V8 지급을 처리하는 동안 세션(`sess.info`)에 올려 두는 V8Delivery — `raise_error` 가 거절을 커밋하기
+#:   전에 선점을 확인하는 데 쓴다. 웹훅(app/api/v8.py `process_event`)이 지급 호출 뒤 지운다.
+V8_DELIVERY_SESSION_KEY = "v8_delivery"
 
 
 def _check_v8_claim(sess, receipt: Receipt, v8: Optional["V8Delivery"]) -> None:
@@ -948,6 +954,7 @@ def _request_product(
             raise ValueError(f"V8 verse not allowed: {v8.verse_id}")
         if order_id != f"v8:{v8.verse_id}:{v8.sale_id}":
             raise ValueError("V8 order_id must be v8:<verseId>:<saleId>")
+        sess.info[V8_DELIVERY_SESSION_KEY] = v8
     prev_receipt = sess.scalar(
         select(Receipt).where(
             # V8 은 라벨(V8/V8_TEST)을 합쳐 본다 — 같은 판매(order_id)는 한 영수증만(DB 유일 색인도 같은 범위)

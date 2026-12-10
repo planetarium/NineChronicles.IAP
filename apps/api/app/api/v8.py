@@ -515,8 +515,11 @@ def _finish(sess, event_id: str, result: str, order_pk: Optional[int] = None, sa
 
 MATCHABLE = (V8OrderStatus.PENDING, V8OrderStatus.CANCELED, V8OrderStatus.EXPIRED)
 #: IAP 상품이 아닌 V8 판매(같은 verse 상점에 IAP 동기화 밖 항목이 올라가 팔림) — 지급할 수도, 우리가 환불할 판매도 아니다.
-#:   이벤트 result·재처리 action 으로 남기고 health `nonIapSales` 로 보고만 한다.
+#:   판매 하나에 이벤트 행 하나(웹훅이면 그 이벤트, 알림 미도착 스캔이면 `not-iap:<verse>:<sale>`)로 남겨 판매를 '쓴 판매'로
+#:   만들고(다시 보지 않는다 — 로그도 한 번), health `nonIapSales` 로 보고한다. 운영자가 확인(`POST /non-iap-sales/{id}/ack`)하면
+#:   result 가 `not_iap_sku_acked: <사유>` 로 바뀌어 빠진다(행과 sale_id 는 남는다).
 NOT_IAP_SKU = "not_iap_sku"
+NOT_IAP_SKU_ACKED = "not_iap_sku_acked"
 
 
 def _is_iap_sku(sess, sku: str) -> bool:
@@ -623,6 +626,29 @@ def _claim_delivery(sess, event_id: str, token: str) -> bool:
         )
         .values(result=f"{V8_CLAIM_PREFIX}{token}", updated_at=now)
     ).rowcount)
+
+
+def _renew_claim(sess, event_id: str, token: str) -> bool:
+    """거절·환불을 쓰기 전 — 선점이 아직 내 것인지 행 잠금(조건부 UPDATE)으로 확인하고 유예를 새로 잡는다.
+
+    지급 경로가 오래 걸려 유예가 지나면 다른 처리기가 넘겨받아 같은 영수증을 지급할 수 있다. 그 뒤 앞 처리기가 거절 경로로
+    빠져 주문 FAILED·환불을 쓰면 지급과 환불이 둘 다 난다. 그래서 거절 쪽 쓰기도 이 확인을 지나야 한다. 호출한 쪽이 같은
+    트랜잭션에서 쓰고 커밋하며, 그 커밋까지 행 잠금을 쥔다. 유예를 새로 잡으므로 뒤이은 환불 왕복 중에도 넘겨받지 못한다."""
+    from app.api.purchase import V8_CLAIM_PREFIX
+
+    t = V8Event.__table__
+    return bool(sess.execute(
+        t.update()
+        .where(t.c.event_id == event_id, t.c.processed_at.is_(None), t.c.result == f"{V8_CLAIM_PREFIX}{token}")
+        .values(updated_at=_now())
+    ).rowcount)
+
+
+def _claim_lost(sess, event_id: str, order_uuid: str, where: str) -> JSONResponse:
+    """선점을 잃은 처리기 — 아무것도 쓰지 않고 503(넘겨받은 처리기가 이어 간다)."""
+    sess.rollback()
+    logger.warning(f"[V8_CLAIM_LOST] event={event_id} order={order_uuid} :: claim taken over before {where}, not writing")
+    return JSONResponse(status_code=503, content={"result": "delivery_in_progress", "orderId": order_uuid})
 
 
 def _release_claim(sess, event_id: str, token: str) -> None:
@@ -750,7 +776,11 @@ def process_event(sess, body: dict) -> JSONResponse:
         if not _is_iap_sku(sess, sku):
             # IAP 상품이 아닌 판매 — 이 IAP 가 지급하거나 환불할 판매가 아니다. 판매 id 가 있으면 이벤트에 남겨 알림 미도착 스캔이
             #   다시 보지 않게 하고, 보고만 한다(health nonIapSales). 200 — V8 재시도 불필요
-            hold = purchase_id if purchase_id and not _used_sale_ids(sess, verse_id, [purchase_id]) else None
+            if purchase_id and _used_sale_ids(sess, verse_id, [purchase_id]):
+                # 알림 미도착 스캔이 먼저 남겼다(`not-iap:` 행) — 같은 판매를 두 번 보고하지 않는다
+                logger.warning(f"[V8_NOT_IAP_SKU] sale already recorded :: event={event_id} sale={purchase_id} sku={sku}")
+                return _finish(sess, event_id, "sale_already_handled", saleId=purchase_id)
+            hold = purchase_id or None
             logger.error(f"[V8_NOT_IAP_SKU] event={event_id} sale={purchase_id} sku={sku} account={account} :: "
                          "not an IAP product, not delivering or refunding")
             return _finish(sess, event_id, NOT_IAP_SKU, sale_id=hold, **({"saleId": purchase_id} if purchase_id else {}))
@@ -830,14 +860,19 @@ def process_event(sess, body: dict) -> JSONResponse:
         avatarAddress=order.avatar_addr,
         planetId=order.planet_id,
     )
-    from app.api.purchase import V8Delivery, V8DeliveryInProgress, V8NeedsReview, _request_product, v8_publish_attempted  # 순환 임포트 회피
+    from app.api.purchase import (  # 순환 임포트 회피
+        V8_DELIVERY_SESSION_KEY, V8Delivery, V8DeliveryInProgress, V8NeedsReview, _request_product, v8_publish_attempted,
+    )
 
     order_key = receipt_schema.data["orderId"]
     delivery = V8Delivery(verse_id=verse_id, sale_id=sale_id, v8_account=account,
                           expected_amount_vx=int(order.price_vx or 0), sales=sales,
                           event_id=event_id, claim_token=claim_token)
     try:
-        receipt = _request_product(receipt_schema, x_iap_packagename=PackageName.NINE_CHRONICLES_V8, sess=sess, v8=delivery)
+        try:
+            receipt = _request_product(receipt_schema, x_iap_packagename=PackageName.NINE_CHRONICLES_V8, sess=sess, v8=delivery)
+        finally:
+            sess.info.pop(V8_DELIVERY_SESSION_KEY, None)
     except V8DeliveryInProgress as e:
         sess.rollback()
         _release_claim(sess, event_id, claim_token)
@@ -856,6 +891,8 @@ def process_event(sess, body: dict) -> JSONResponse:
     except ValueError as e:
         # 지급 거절(한도·기간·레벨·금액/상품 불일치 등) — 영수증은 그 상태로 커밋돼 있다. 결제는 됐으니 VX 를 돌려준다.
         sess.rollback()
+        if not _renew_claim(sess, event_id, claim_token):
+            return _claim_lost(sess, event_id, order_uuid, "reject/refund")
         receipt = sess.scalar(select(Receipt).where(Receipt.store.in_((Store.V8, Store.V8_TEST)), Receipt.order_id == order_key))
         order = sess.get(V8Order, order_pk)
         if receipt is not None:
@@ -898,6 +935,8 @@ def process_event(sess, body: dict) -> JSONResponse:
         order.status = V8OrderStatus.NEEDS_REVIEW
         order.msg = f"receipt status {receipt.status.name} after publish attempt"
         return _finish(sess, event_id, "needs_review", order_pk, sale_id, orderId=order_uuid)
+    if not _renew_claim(sess, event_id, claim_token):
+        return _claim_lost(sess, event_id, order_uuid, "reject/refund")
     order.status = V8OrderStatus.FAILED
     order.msg = f"receipt status {receipt.status.name}"
     sess.commit()
@@ -1006,8 +1045,7 @@ def _orderless_refund_failed(sess):
 
 
 @admin_router.get("/health")
-def v8_health(stale_minutes: int = 15, limit: int = 50, reprocess_stale_minutes: int = 30, non_iap_hours: int = 24,
-              sess=Depends(session)):
+def v8_health(stale_minutes: int = 15, limit: int = 50, reprocess_stale_minutes: int = 30, sess=Depends(session)):
     """경보용 조회(정기 작업이 부른다). 0 이 아니면 운영 확인:
     - 정기 재처리(워커 beat iap.v8_reprocess, 10분)가 `reprocess_stale_minutes` 넘게 끝까지 돈 적이 없음(reprocess.stale —
       한 번도 안 돌았어도 stale). V8 이 설정된 배포(웹훅 비밀·verse)에서만 경보
@@ -1020,8 +1058,9 @@ def v8_health(stale_minutes: int = 15, limit: int = 50, reprocess_stale_minutes:
       자동 지급·환불을 건너뛴 판매. 정상 구성(verse 하나에 IAP 하나)에선 나올 수 없다 — 같은 verse 를 받는 다른 IAP 배포나
       DB 되돌림을 확인한다. 판매가 스캔 범위(orphan_hours)에 있는 동안 남는다
     - nonIapSales: IAP 상품(Product.google_sku)이 아닌 V8 판매 — 지급도 환불도 하지 않았다. 같은 verse 상점에 IAP 동기화 밖
-      항목이 올라가 팔린 것이다(사람이 V8 상점에서 직접 만든 항목 등). 웹훅으로 온 것(최근 `non_iap_hours`)과 마지막 정기
-      재처리의 알림 미도착 스캔이 본 것. 판매를 확인해 V8 상점에서 그 항목을 끄고 구매자 처리를 정한다
+      항목이 올라가 팔린 것이다(사람이 V8 상점에서 직접 만든 항목 등). 웹훅이나 알림 미도착 스캔이 남긴 이벤트 행 중 운영자가
+      아직 확인하지 않은 것(시간 창 없음). 판매를 확인해 V8 상점에서 그 항목을 끄고 구매자 처리를 정한 뒤
+      `POST /non-iap-sales/{eventId}/ack` 로 내린다
     """
     cutoff = _stale(stale_minutes)
 
@@ -1058,15 +1097,11 @@ def v8_health(stale_minutes: int = 15, limit: int = 50, reprocess_stale_minutes:
     }
     # 마지막 정기 재처리가 본, 다른 곳으로 알림이 전달됐는데 이 IAP 엔 기록이 없는 판매(_delivered_elsewhere) — 자동 지급·환불 안 함
     elsewhere = list(((hb.payload or {}).get("deliveredElsewhere") or []) if hb is not None else [])[:limit]
-    non_iap = [{"eventId": e.event_id, "saleId": e.sale_id or (e.payload or {}).get("purchaseId"),
-                "productId": (e.payload or {}).get("productId"), "account": (e.payload or {}).get("account")}
-               for e in sess.scalars(select(V8Event).where(V8Event.result == NOT_IAP_SKU,
-                                                           V8Event.created_at >= _now() - timedelta(hours=non_iap_hours))
+    non_iap = [{"eventId": e.event_id, "verse": e.verse_id, "saleId": e.sale_id or (e.payload or {}).get("purchaseId"),
+                "productId": (e.payload or {}).get("productId"), "account": (e.payload or {}).get("account"),
+                "createdAt": e.created_at.isoformat() if e.created_at else None}
+               for e in sess.scalars(select(V8Event).where(V8Event.result == NOT_IAP_SKU)
                                      .order_by(V8Event.created_at).limit(limit)).all()]
-    seen = {str(x["saleId"]) for x in non_iap if x["saleId"]}
-    non_iap += [x for x in (((hb.payload or {}).get("nonIapSales") or []) if hb is not None else [])
-                if str(x.get("saleId")) not in seen]
-    non_iap = non_iap[:limit]
     return {
         "ok": not (stuck or refund_failed or needs_review or ev_fail or ev_review or ev or elsewhere or non_iap
                    or reprocess["stale"]),
@@ -1087,14 +1122,13 @@ def _v8_configured() -> bool:
     return bool(config.v8_webhook_secret and config.v8_verses)
 
 
-def _record_heartbeat(sess, summary: dict, delivered_elsewhere: Optional[list] = None,
-                      non_iap_sales: Optional[list] = None) -> None:
+def _record_heartbeat(sess, summary: dict, delivered_elsewhere: Optional[list] = None) -> None:
     sess.rollback()
     hb = sess.scalar(select(V8Event).where(V8Event.event_id == HEARTBEAT_EVENT_ID))
     if hb is None:
         hb = V8Event(event_id=HEARTBEAT_EVENT_ID, verse_id="*", payload={}, result=HEARTBEAT_RESULT)
         sess.add(hb)
-    hb.payload = {"summary": summary, "deliveredElsewhere": delivered_elsewhere or [], "nonIapSales": non_iap_sales or []}
+    hb.payload = {"summary": summary, "deliveredElsewhere": delivered_elsewhere or []}
     hb.processed_at = _now()
     try:
         sess.commit()
@@ -1245,9 +1279,7 @@ def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: in
                 else:
                     elsewhere = [{k: a.get(k) for k in ("verse", "saleId", "productId", "account", "deliveryEventId")}
                                  for a in out["actions"] if a["action"] == DELIVERED_ELSEWHERE]
-                    non_iap = [{k: a.get(k) for k in ("verse", "saleId", "productId", "account")}
-                               for a in out["actions"] if a["action"] == NOT_IAP_SKU]
-                    _record_heartbeat(sess, out["summary"], elsewhere, non_iap)
+                    _record_heartbeat(sess, out["summary"], elsewhere)
             return out
         finally:
             conn.execute(text("SELECT pg_advisory_unlock(hashtext(:k))"), {"k": REPROCESS_LOCK_KEY})
@@ -1284,6 +1316,27 @@ def v8_close_event(event_id: str, reason: str, dry_run: bool = True, sess=Depend
     e.processed_at = _now()
     sess.commit()
     logger.warning(f"[V8_EVENT_CLOSED] event={event_id} sale={e.sale_id} :: {reason[:200]}")
+    return view
+
+
+@admin_router.post("/non-iap-sales/{event_id}/ack")
+def v8_ack_non_iap_sale(event_id: str, reason: str, dry_run: bool = True, sess=Depends(session)):
+    """health `nonIapSales` 의 판매를 운영자가 확인 처리한다(기본 드라이런). V8 상점에서 그 항목을 끄고 구매자 처리를 정한 뒤
+    부른다. 이벤트 행과 sale_id 는 남는다(판매는 계속 '쓴 판매' — 지급·환불·알림 미도착 스캔 대상이 아니다). result 만
+    `not_iap_sku_acked: <사유>` 로 바뀌어 health 에서 빠진다. 확인 안 된 IAP 밖 판매가 아니면 409."""
+    e = sess.scalar(select(V8Event).where(V8Event.event_id == event_id).with_for_update())
+    if e is None:
+        raise HTTPException(status_code=404, detail="event not found")
+    if e.result != NOT_IAP_SKU:
+        raise HTTPException(status_code=409, detail=f"not an unacknowledged non-IAP sale: {e.result}")
+    view = {"dryRun": dry_run, "eventId": event_id, "verse": e.verse_id, "saleId": e.sale_id,
+            "productId": (e.payload or {}).get("productId"), "result": f"{NOT_IAP_SKU_ACKED}: {reason[:200]}"}
+    if dry_run:
+        sess.rollback()
+        return view
+    e.result = view["result"]
+    sess.commit()
+    logger.warning(f"[V8_NOT_IAP_SKU] acknowledged event={event_id} sale={e.sale_id} :: {reason[:200]}")
     return view
 
 
@@ -1419,10 +1472,26 @@ def _scan_orphan_sale(sess, verse: str, x: dict, sales: list, used: set, since: 
         return
     account, sku = sale_wallet(x), sale_product(x)
     if not _is_iap_sku(sess, sku):
-        # IAP 상품이 아닌 판매 — 지급할 주문도 없고, 이 IAP 가 환불할 판매도 아니다(같은 verse 상점의 다른 항목). 보고만
+        # IAP 상품이 아닌 판매 — 지급할 주문도 없고, 이 IAP 가 환불할 판매도 아니다(같은 verse 상점의 다른 항목). 보고만.
+        #   판매를 이벤트 행으로 한 번 남긴다 → 다음 스캔부터 '쓴 판매'라 다시 보지 않고(로그도 한 번), health nonIapSales 에
+        #   운영자가 확인할 때까지 남는다. 웹훅이 같은 판매를 먼저 남겼으면 used 에 있어 여기까지 오지 않는다
         sess.commit()
-        logger.error(f"[V8_ORPHAN] not an IAP product, not touching :: verse={verse} sale={sid} sku={sku}")
         actions.append({"action": NOT_IAP_SKU, "verse": verse, "saleId": sid, "productId": sku, "account": account})
+        if dry_run:
+            return
+        with _Guard(sess, actions[-1]):
+            try:
+                sess.add(V8Event(event_id=f"not-iap:{verse}:{sid}", verse_id=verse, sale_id=sid, result=NOT_IAP_SKU,
+                                 processed_at=_now(), payload={"source": "reprocess_scan", "verseId": verse,
+                                                               "purchaseId": sid, "productId": sku, "account": account}))
+                sess.commit()
+            except IntegrityError:  # 같은 판매를 다른 처리(웹훅·다른 재처리)가 방금 남겼다
+                sess.rollback()
+                actions[-1]["result"] = "already_recorded"
+                return
+            actions[-1]["result"] = "recorded"
+            logger.error(f"[V8_NOT_IAP_SKU] orphan scan :: verse={verse} sale={sid} sku={sku} account={account} :: "
+                         "not an IAP product, not delivering or refunding")
         return
     elsewhere = _delivered_elsewhere(sess, x)
     if elsewhere is not None:

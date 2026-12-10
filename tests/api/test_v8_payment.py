@@ -2218,78 +2218,132 @@ class TestDeliveryClaim:
 
 
 class TestTwoHandlersRace:
-    """같은 이벤트를 **두 커넥션**에서 동시에 — 첫 처리기를 영수증 INSERT 뒤·발행 전에 세워 두고 두 번째를 끝까지 돌린다.
-    고치기 전에는 두 번째가 같은 영수증을 이어 받아 발행하고, 첫째도 이어서 발행해 지급 메시지 2번·마일리지 2번이었다."""
+    """같은 이벤트를 **두 커넥션**에서 동시에(실제 커밋) — 처리기 A 를 영수증 INSERT 뒤·발행 전(`check_required_level`)에 세워 두고
+    B 를 돌린다. 선점이 없을 때의 실측: B 가 진행 중인 영수증을 이어 받아 발행·지급하고(delivered), A 는 깨어난 뒤 발행 단계에서
+    오류로 끝났다(delivery_error) — A 가 다른 경로(거절)로 빠졌으면 같은 판매를 지급하고 환불까지 할 수 있었다."""
 
-    def test_same_event_from_two_connections_delivers_once(self, db_engine, v8_config, fake_sales, monkeypatch):
-        import threading
-
+    @staticmethod
+    def _order(db_engine, fake_sales):
+        """실제 커밋하는 상품·주문·판매와 웹훅 본문. 끝나면 `cleanup()` 으로 지운다."""
         from sqlalchemy import delete
         from sqlalchemy.orm import Session
 
-        import app.api.purchase as pm
-        from app.api.v8 import process_event
-
         key = ec.generate_private_key(ec.SECP256K1())
         agent = _key_address(key)
-        avatar = derive_avatar_address(agent, 0)
         account = Account.create().address.lower()
         sku = f"g_pkg_v8race{uuid4().hex[:8]}"
         eid = f"race-{uuid4()}"
         setup = Session(db_engine)
-        product_id = order_id = None
+        ids = {"product": None, "order": None}
+
+        def cleanup():
+            setup.rollback()
+            setup.execute(delete(V8Event).where(V8Event.event_id == eid))
+            if ids["order"] is not None:
+                setup.execute(delete(V8Order).where(V8Order.id == ids["order"]))
+            if ids["product"] is not None:
+                setup.execute(delete(Receipt).where(Receipt.product_id == ids["product"]))
+                setup.execute(delete(Product).where(Product.id == ids["product"]))
+            setup.execute(delete(Mileage).where(Mileage.agent_addr == agent))
+            setup.commit()
+            setup.close()
+
         try:
             p = Product(name=sku, google_sku=sku, apple_sku=sku + "_a", apple_sku_k=sku + "_k", product_type=ProductType.IAP,
                         active=True, size=ProductAssetUISize.ONE_BY_ONE, path=f"test/{sku}.png", l10n_key=sku.upper(),
                         mileage=48)
             setup.add(p)
             setup.commit()
-            product_id = p.id
+            ids["product"] = p.id
             order = V8Order(verse_id=VERSE, v8_account=account, product_id=p.id, sku=sku, agent_addr=agent,
-                            avatar_addr=avatar, planet_id=PLANET, price_vx=299, status=V8OrderStatus.PENDING,
-                            expires_at=datetime.now(timezone.utc) + timedelta(minutes=30))
+                            avatar_addr=derive_avatar_address(agent, 0), planet_id=PLANET, price_vx=299,
+                            status=V8OrderStatus.PENDING, expires_at=datetime.now(timezone.utc) + timedelta(minutes=30))
             setup.add(order)
             setup.commit()
-            order_id, order_uuid = order.id, str(order.uuid)
+            ids["order"] = order.id
             sid = fake_sales.add(sku, 299, account=account)
-            body = {"eventId": eid, "eventType": "vx_shop.purchase", "verseId": VERSE, "account": account,
-                    "productId": sku, "quantity": 1, "stage": "PROD", "timestamp": int(time.time()),
-                    "purchaseId": int(sid), "clientReference": order_uuid}
+        except Exception:
+            cleanup()
+            raise
+        body = {"eventId": eid, "eventType": "vx_shop.purchase", "verseId": VERSE, "account": account,
+                "productId": sku, "quantity": 1, "stage": "PROD", "timestamp": int(time.time()),
+                "purchaseId": int(sid), "clientReference": str(order.uuid)}
+        return {"setup": setup, "body": body, "eid": eid, "agent": agent, "product_id": ids["product"],
+                "order_id": ids["order"], "cleanup": cleanup}
 
-            reached, release = threading.Event(), threading.Event()
-            real_level = pm.check_required_level
+    @staticmethod
+    def _run(db_engine, body, results, name):
+        from sqlalchemy.orm import Session
 
-            def paused(sess, receipt, product):
-                if threading.current_thread().name == "handler-a":
-                    reached.set()
-                    assert release.wait(20)
-                return real_level(sess, receipt, product)
+        from app.api.v8 import process_event
 
-            monkeypatch.setattr(pm, "check_required_level", paused)
+        s = Session(db_engine)
+        try:
+            r = process_event(s, dict(body))
+            results[name] = (r.status_code, json.loads(r.body)["result"])
+        except Exception as e:  # noqa: BLE001
+            results[name] = ("raised", repr(e))
+        finally:
+            s.close()
+
+    def _pause_a(self, monkeypatch, on_wake=None):
+        """처리기 A 를 `check_required_level` 에서 세운다. 깨어나면 `on_wake(sess, receipt)` 를 먼저 부른다."""
+        import threading
+
+        import app.api.purchase as pm
+
+        reached, release = threading.Event(), threading.Event()
+        real_level = pm.check_required_level
+
+        def paused(sess, receipt, product):
+            if threading.current_thread().name == "handler-a":
+                reached.set()
+                assert release.wait(20)
+                if on_wake is not None:
+                    on_wake(sess, receipt)
+            return real_level(sess, receipt, product)
+
+        monkeypatch.setattr(pm, "check_required_level", paused)
+        return reached, release
+
+    def _check_delivered_once(self, db_engine, ctx, send_mock, fake_sales):
+        from sqlalchemy.orm import Session
+
+        assert send_mock.call_count == 1
+        assert fake_sales.refunds == []
+        check = Session(db_engine)
+        try:
+            assert check.scalar(select(Mileage.mileage).where(Mileage.agent_addr == ctx["agent"])) == 48
+            assert check.scalar(select(func.count(Receipt.id)).where(Receipt.product_id == ctx["product_id"])) == 1
+            r = check.scalar(select(Receipt).where(Receipt.product_id == ctx["product_id"]))
+            assert r.status == ReceiptStatus.VALID
+            o = check.get(V8Order, ctx["order_id"])
+            assert o.status == V8OrderStatus.DELIVERED, o.msg
+            ev = check.scalar(select(V8Event).where(V8Event.event_id == ctx["eid"]))
+            assert (ev.result, ev.processed_at is not None) == ("delivered", True)
+        finally:
+            check.close()
+
+    def test_same_event_from_two_connections_delivers_once(self, db_engine, v8_config, fake_sales, monkeypatch):
+        """A 가 선점을 쥔 채 멈춰 있으면(유예 안) B 는 503 으로 물러나고, A 가 깨어나 혼자 지급한다."""
+        import threading
+
+        from sqlalchemy.orm import Session
+
+        import app.api.purchase as pm
+        from app.api.v8 import process_event
+
+        ctx = self._order(db_engine, fake_sales)
+        try:
+            reached, release = self._pause_a(monkeypatch)
             send = patch.object(pm, "send_to_worker", return_value="task-1")
             send_mock = send.start()
             results = {}
-
-            def run_a():
-                s = Session(db_engine)
-                try:
-                    r = process_event(s, dict(body))
-                    results["a"] = (r.status_code, json.loads(r.body)["result"])
-                except Exception as e:  # noqa: BLE001
-                    results["a"] = ("raised", repr(e))
-                finally:
-                    s.close()
-
             try:
-                t = threading.Thread(target=run_a, name="handler-a")
+                t = threading.Thread(target=self._run, args=(db_engine, ctx["body"], results, "a"), name="handler-a")
                 t.start()
                 assert reached.wait(20), "handler A never reached the pause point"
-                sb = Session(db_engine)
-                try:
-                    rb = process_event(sb, dict(body))
-                    results["b"] = (rb.status_code, json.loads(rb.body)["result"])
-                finally:
-                    sb.close()
+                self._run(db_engine, ctx["body"], results, "b")
                 release.set()
                 t.join(30)
             finally:
@@ -2298,28 +2352,63 @@ class TestTwoHandlersRace:
 
             assert results["b"] == (503, "delivery_in_progress"), results
             assert results["a"] == (200, "delivered"), results
-            assert send_mock.call_count == 1
+            self._check_delivered_once(db_engine, ctx, send_mock, fake_sales)
             check = Session(db_engine)
-            try:
-                assert check.scalar(select(Mileage.mileage).where(Mileage.agent_addr == agent)) == 48
-                assert check.scalar(select(func.count(Receipt.id)).where(Receipt.product_id == product_id)) == 1
-                assert check.get(V8Order, order_id).status == V8OrderStatus.DELIVERED
-                # 세 번째(늦은 재전달)는 이미 처리된 이벤트
-                r3 = process_event(check, dict(body))
+            try:  # 세 번째(늦은 재전달)는 이미 처리된 이벤트
+                r3 = process_event(check, dict(ctx["body"]))
                 assert json.loads(r3.body) == {"result": "delivered", "duplicate": True}
             finally:
                 check.close()
         finally:
-            setup.rollback()
-            setup.execute(delete(V8Event).where(V8Event.event_id == eid))
-            if order_id is not None:
-                setup.execute(delete(V8Order).where(V8Order.id == order_id))
-            if product_id is not None:
-                setup.execute(delete(Receipt).where(Receipt.product_id == product_id))
-                setup.execute(delete(Product).where(Product.id == product_id))
-            setup.execute(delete(Mileage).where(Mileage.agent_addr == agent))
-            setup.commit()
-            setup.close()
+            ctx["cleanup"]()
+
+    @pytest.mark.parametrize("a_wakes_into", ["publish", "raise_error_reject", "plain_value_error"])
+    def test_takeover_after_grace_while_first_handler_alive(self, db_engine, v8_config, fake_sales, monkeypatch,
+                                                            a_wakes_into):
+        """🟡 유예가 지나 B 가 선점을 넘겨받은 뒤 A 가 살아서 깨어난다 — A 는 발행(`_check_v8_claim`)도, 거절 커밋(`raise_error`)도,
+        주문 FAILED·환불(`_renew_claim`)도 하지 않고 503 으로 물러난다. 지급은 B 한 번, 환불 없음. 고치기 전 `raise_error_reject`
+        는 A 가 영수증 REQUIRED_LEVEL·주문 REFUNDED 로 VX 를 돌려주고 B 는 지급해 지급+환불이 같이 났다."""
+        import threading
+
+        import app.api.purchase as pm
+
+        def on_wake(sess, receipt):
+            if a_wakes_into == "raise_error_reject":  # 레벨 미달·조회 실패처럼 raise_error 로 거절
+                receipt.status = ReceiptStatus.REQUIRED_LEVEL
+                receipt.msg = "stale reject"
+                pm.raise_error(sess, receipt, ValueError("stale reject"))
+            elif a_wakes_into == "plain_value_error":  # raise_error 를 거치지 않는 거절(웹훅의 ValueError 분기)
+                raise ValueError("stale reject")
+
+        ctx = self._order(db_engine, fake_sales)
+        try:
+            reached, release = self._pause_a(monkeypatch, on_wake)
+            send = patch.object(pm, "send_to_worker", return_value="task-1")
+            send_mock = send.start()
+            results = {}
+            try:
+                ta = threading.Thread(target=self._run, args=(db_engine, ctx["body"], results, "a"), name="handler-a")
+                ta.start()
+                assert reached.wait(20), "handler A never reached the pause point"
+                setup = ctx["setup"]  # A 의 선점이 유예를 넘긴 것으로(A 는 살아서 멈춰 있다)
+                setup.execute(V8Event.__table__.update().where(V8Event.event_id == ctx["eid"])
+                              .values(updated_at=datetime.now(timezone.utc) - timedelta(seconds=300)))
+                setup.commit()
+                tb = threading.Thread(target=self._run, args=(db_engine, ctx["body"], results, "b"), name="handler-b")
+                tb.start()
+                tb.join(1.5)  # B 가 넘겨받아 A 가 쥔 영수증 쪽에서 기다리게
+                release.set()
+                ta.join(30)
+                tb.join(30)
+            finally:
+                release.set()
+                send.stop()
+
+            assert results["a"] == (503, "delivery_in_progress"), results
+            assert results["b"] == (200, "delivered"), results
+            self._check_delivered_once(db_engine, ctx, send_mock, fake_sales)
+        finally:
+            ctx["cleanup"]()
 
 
 class TestManualReprocessLock:
@@ -2353,15 +2442,69 @@ class TestNonIapSales:
 
     SKU = "vx_shop_hat01"  # Product.google_sku 에 없는 V8 상점 항목
 
-    def test_orphan_non_iap_sale_is_reported_not_refunded(self, client, db_session, fake_sales, admin_headers):
+    @staticmethod
+    def _health(client, admin_headers):
+        return client.get("/api/admin/v8/health", headers=admin_headers).json()
+
+    @staticmethod
+    def _ack(client, admin_headers, event_id, dry_run):
+        return client.post(f"/api/admin/v8/non-iap-sales/{event_id}/ack?reason=hat%20item%20off&"
+                           f"dry_run={'true' if dry_run else 'false'}", headers=admin_headers)
+
+    def test_orphan_non_iap_sale_is_recorded_once_and_acked(self, client, db_session, fake_sales, admin_headers, monkeypatch):
+        """알림 미도착 스캔 — 판매를 이벤트 행으로 한 번 남기고(로그 한 번), 다음 실행부터는 다시 보지 않는다. health 는 시간 창
+        없이 확인 안 된 것을 보고하고, 운영자 확인(ack)으로 내린다."""
+        import app.api.v8 as v8mod
+
+        logged = []
+        real_error = v8mod.logger.error
+        monkeypatch.setattr(v8mod.logger, "error", lambda msg, *a, **k: (logged.append(msg), real_error(msg, *a, **k))[1])
         sid = fake_sales.add(self.SKU, 500, created=datetime.now(timezone.utc) - timedelta(hours=1))
-        for _ in range(2):  # 다음 실행에서도 환불하지 않는다
-            run = _reprocess(client, admin_headers, dry_run=False, scheduled="true")
-            assert [(a["action"], a["saleId"], a.get("result")) for a in run["actions"]] == [("not_iap_sku", sid, None)], run
+        dry = _reprocess(client, admin_headers, dry_run=True)
+        assert [(a["action"], a["saleId"]) for a in dry["actions"]] == [("not_iap_sku", sid)], dry
+        assert db_session.scalar(select(func.count(V8Event.id)).where(V8Event.sale_id == sid)) == 0  # 드라이런은 안 남긴다
+
+        run = _reprocess(client, admin_headers, dry_run=False, scheduled="true")
+        assert [(a["action"], a["saleId"], a.get("result")) for a in run["actions"]] == [("not_iap_sku", sid, "recorded")], run
+        run = _reprocess(client, admin_headers, dry_run=False, scheduled="true")
+        assert run["actions"] == [], run  # 이미 '쓴 판매' — 다시 보지 않는다
         assert fake_sales.refunds == []
-        assert db_session.scalar(select(func.count(V8Event.id)).where(V8Event.sale_id == sid)) == 0
-        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
-        assert h["ok"] is False and [(x["saleId"], x["productId"]) for x in h["nonIapSales"]] == [(sid, self.SKU)], h
+        assert len([m for m in logged if "[V8_NOT_IAP_SKU]" in m]) == 1, logged
+        eid = f"not-iap:{VERSE}:{sid}"
+        ev = db_session.scalar(select(V8Event).where(V8Event.sale_id == sid))
+        assert (ev.event_id, ev.result, ev.processed_at is not None) == (eid, "not_iap_sku", True)
+        hb = db_session.scalar(select(V8Event).where(V8Event.event_id == "v8:reprocess:heartbeat"))
+        assert "nonIapSales" not in (hb.payload or {})
+
+        h = self._health(client, admin_headers)
+        assert h["ok"] is False and [(x["eventId"], x["saleId"], x["productId"]) for x in h["nonIapSales"]] == \
+            [(eid, sid, self.SKU)], h
+        # 시간 창이 없다 — 오래된 것도 확인 전까지 남는다
+        ev.created_at = datetime.now(timezone.utc) - timedelta(days=30)
+        db_session.commit()
+        assert [x["eventId"] for x in self._health(client, admin_headers)["nonIapSales"]] == [eid]
+
+        r = self._ack(client, admin_headers, eid, dry_run=True)
+        assert r.status_code == 200 and r.json()["result"] == "not_iap_sku_acked: hat item off", r.text
+        assert [x["eventId"] for x in self._health(client, admin_headers)["nonIapSales"]] == [eid]  # 드라이런은 그대로
+        r = self._ack(client, admin_headers, eid, dry_run=False)
+        assert r.status_code == 200, r.text
+        h = self._health(client, admin_headers)
+        assert h["nonIapSales"] == [] and h["ok"] is True, h
+        db_session.expire_all()
+        assert db_session.scalar(select(V8Event.sale_id).where(V8Event.event_id == eid)) == sid  # 행·판매는 남는다
+        assert _reprocess(client, admin_headers, dry_run=False)["actions"] == []
+        assert self._ack(client, admin_headers, eid, dry_run=False).status_code == 409  # 두 번 확인 안 함
+        assert self._ack(client, admin_headers, "no-such-event", dry_run=True).status_code == 404
+
+    def test_ack_refuses_other_events(self, client, db_session, fake_sales, admin_headers):
+        p = make_product(db_session)
+        oid = intent(client, p).json()["orderId"]
+        sid = fake_sales.add(p.google_sku, 299)
+        w, eid = webhook_request(client, sku=p.google_sku, extra={"purchaseId": int(sid), "clientReference": oid})
+        assert w.json()["result"] == "delivered", w.text
+        r = self._ack(client, admin_headers, eid, dry_run=False)
+        assert r.status_code == 409, r.text
 
     def test_webhook_for_non_iap_sale_is_reported_not_refunded(self, client, db_session, fake_sales, admin_headers):
         sid = fake_sales.add(self.SKU, 500, created=datetime.now(timezone.utc) - timedelta(hours=1))
@@ -2372,8 +2515,20 @@ class TestNonIapSales:
         assert ev.processed_at is not None and ev.sale_id == sid  # 판매를 이 이벤트에 남겨 알림 미도착 스캔이 다시 안 본다
         run = _reprocess(client, admin_headers, dry_run=False, scheduled="true")
         assert run["actions"] == [], run
-        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
+        h = self._health(client, admin_headers)
         assert h["ok"] is False and [(x["eventId"], x["saleId"]) for x in h["nonIapSales"]] == [(eid, sid)], h
+        assert self._ack(client, admin_headers, eid, dry_run=False).status_code == 200
+        assert self._health(client, admin_headers)["nonIapSales"] == []
+
+    def test_webhook_after_scan_recorded_does_not_report_twice(self, client, db_session, fake_sales, admin_headers):
+        """스캔이 먼저 남긴 판매의 알림이 늦게 오면 — 같은 판매를 두 번 보고하지 않는다."""
+        sid = fake_sales.add(self.SKU, 500, created=datetime.now(timezone.utc) - timedelta(hours=1))
+        run = _reprocess(client, admin_headers, dry_run=False, scheduled="true")
+        assert [a.get("result") for a in run["actions"]] == ["recorded"], run
+        w, eid = webhook_request(client, sku=self.SKU, extra={"purchaseId": int(sid)})
+        assert w.status_code == 200 and w.json()["result"] == "sale_already_handled", w.text
+        assert [x["eventId"] for x in self._health(client, admin_headers)["nonIapSales"]] == [f"not-iap:{VERSE}:{sid}"]
+        assert fake_sales.refunds == []
 
     def test_inactive_iap_product_sale_is_still_refunded(self, client, db_session, fake_sales, admin_headers):
         """판매 뒤에 꺼진 IAP 상품은 여전히 IAP 상품 — 주문 없는 판매는 예전대로 환불."""
