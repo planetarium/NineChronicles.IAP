@@ -214,6 +214,18 @@ def sale_product(sale: dict) -> str:
     return str((sale.get("item") or {}).get("productId") or "")
 
 
+def sale_client_reference(sale: dict) -> Optional[str]:
+    """판매의 clientReference(게임이 결제 창에 넘긴 우리 주문 id). V8 판매 조회 API 는 이 값을 최상위가 아니라
+    외부 전달 기록 `externalDelivery.requestPayload.clientReference`(알림 본문 그대로)에 담아 준다 — 전달 기록이 없으면 None.
+    최상위 칸이 생기면 그것을 먼저 쓴다. 문자열이 아니면 None."""
+    ref = sale.get("clientReference")
+    if not isinstance(ref, str):
+        delivery = sale.get("externalDelivery")
+        payload = delivery.get("requestPayload") if isinstance(delivery, dict) else None
+        ref = payload.get("clientReference") if isinstance(payload, dict) else None
+    return ref if isinstance(ref, str) and ref else None
+
+
 def sale_is_completed(sale: dict) -> bool:
     return str(sale.get("status") or "").lower() == "completed" and not sale.get("refundedAt")
 

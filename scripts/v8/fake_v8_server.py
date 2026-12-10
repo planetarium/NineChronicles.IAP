@@ -148,7 +148,9 @@ class Handler(BaseHTTPRequestHandler):
                     "_verse": b["verseId"].lower(),
                 }
                 if b.get("clientReference") and u.path == "/__fake/purchase":
-                    sale["clientReference"] = b["clientReference"]
+                    # 실제 V8 판매 조회처럼 최상위가 아니라 외부 전달 기록(알림 본문) 안에 담는다
+                    sale["externalDelivery"] = {"status": "failed", "attemptCount": 5,
+                                                "requestPayload": {"purchaseId": sid, "clientReference": b["clientReference"]}}
                 STATE["sales"].append(sale)
             if u.path == "/__fake/pay":
                 if not self.server.webhook:
