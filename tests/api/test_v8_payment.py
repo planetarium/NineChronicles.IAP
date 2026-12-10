@@ -13,6 +13,9 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from eth_account import Account
 from eth_account.messages import encode_defunct
 from fastapi.testclient import TestClient
@@ -37,9 +40,33 @@ from shared.utils.v8 import (
 VERSE = "test-9c-verse"
 PLANET = "0x100000000000"  # ODIN_INTERNAL
 SECRET = "test-webhook-secret"
-AGENT = "0x1111111111111111111111111111111111111111"
-# avatar 는 agent 에서 유도된 주소여야 한다(무료 상품 경로가 유도 불일치를 거절 — IAP#512).
+
+
+def _key_address(private_key) -> str:
+    """secp256k1 공개키 → 9c 주소(keccak256 하위 20바이트, 0x+소문자) — app/requester_auth.public_key_to_address 와 같은 계산."""
+    from app.requester_auth import public_key_to_address
+
+    return public_key_to_address(private_key.public_key())
+
+
+def requester_token(private_key, *, iat=None, lifetime=3600) -> str:
+    """요청자 증명(app/requester_auth.py) — Unity `ArenaServiceManager.CreateJwt` 모양의 ES256K 유저 토큰. Authorization 값."""
+    now = int(time.time()) if iat is None else iat
+    payload = {"sub": private_key.public_key().public_bytes(Encoding.X962, PublicFormat.CompressedPoint).hex(),
+               "iat": now, "exp": now + lifetime, "aud": "iap"}
+    payload_bytes = json.dumps(payload, separators=(",", ":")).encode()
+    sig = private_key.sign(payload_bytes, ec.ECDSA(hashes.SHA256()))
+    enc = base64.urlsafe_b64encode
+    header = enc(json.dumps({"alg": "ES256K", "typ": "JWT"}).encode())
+    return "Bearer " + b".".join([header, enc(payload_bytes), enc(sig)]).decode().replace("=", "")
+
+
+# agent 는 실제 키의 주소 — intent 의 요청자 증명(무료·마일리지는 늘 강제)을 이 키로 서명한다.
+AGENT_KEY = ec.generate_private_key(ec.SECP256K1())
+AGENT = _key_address(AGENT_KEY)
+# avatar 는 agent 에서 유도된 주소여야 한다(무료 상품 경로가 유도 불일치를 거절 — IAP#512, intent 는 유료도 강제).
 AVATAR = derive_avatar_address(AGENT, 0)
+AVATAR_2 = derive_avatar_address(AGENT, 1)  # 같은 agent 의 다른 아바타(슬롯 1)
 SIGNER = Account.create()
 PLAYER = Account.create()  # V8 계정(토큰 account) — 9c 에이전트와 다를 수 있다
 
@@ -201,10 +228,25 @@ def make_product(db_session, *, sku="g_pkg_v8test01", usd=2.99, vx=299, ptype=Pr
     return p
 
 
-def intent(client, product, token=None, **over):
+_AUTO = object()
+
+
+def iap_skus(db_session, *skus) -> None:
+    """알림 미도착·주문 없는 판매 시험용 — 그 SKU 가 IAP 상품이어야 환불 대상이다(IAP 상품이 아닌 판매는 보고만, NOT_IAP_SKU)."""
+    for sku in skus:
+        make_product(db_session, sku=sku, usd=None, vx=None, listed=False)
+
+
+def intent(client, product, token=None, auth=_AUTO, **over):
+    """주문. `auth` 기본은 AGENT 키의 요청자 증명(새 웹 클라이언트처럼), None 이면 안 붙임, 문자열이면 그 Authorization 값."""
     body = {"productId": product.id, "agentAddress": AGENT, "avatarAddress": AVATAR, "planetId": PLANET}
     body.update(over)
-    return client.post("/api/v8/intent", json=body, headers={"X-V8-Auth": token or game_token()})
+    headers = {"X-V8-Auth": token or game_token()}
+    if auth is _AUTO:
+        auth = requester_token(AGENT_KEY)
+    if auth:
+        headers["Authorization"] = auth
+    return client.post("/api/v8/intent", json=body, headers=headers)
 
 
 # ───────────────────────────────────────────── 단위(DB 없음)
@@ -465,7 +507,7 @@ class TestIntent:
         db_session.commit()
         r = intent(client, p)
         assert r.status_code == 400 and r.json()["detail"]["code"] == "LIMIT", r.text
-        other_avatar = "0x" + "4" * 40
+        other_avatar = AVATAR_2
         r = intent(client, p, avatarAddress=other_avatar)
         assert r.status_code == 200, r.text
         # 그 아바타 주문이 결제 중(PAID)이면 같은 아바타 두 번째는 거절
@@ -481,7 +523,7 @@ class TestIntent:
                                order_id="GPA.acct1", purchased_at=datetime.now(timezone.utc), product_id=p.id,
                                planet_id=PLANET.encode(), status=ReceiptStatus.VALID))
         db_session.commit()
-        r = intent(client, p, avatarAddress="0x" + "4" * 40)  # 다른 아바타여도 같은 계정이면 거절
+        r = intent(client, p, avatarAddress=AVATAR_2)  # 다른 아바타여도 같은 계정이면 거절
         assert r.status_code == 400 and r.json()["detail"]["code"] == "LIMIT", r.text
 
     def test_free_product_delivered_at_intent(self, client, db_session):
@@ -913,6 +955,7 @@ class TestOpsApi:
         assert webhook_request(client, sku=p2.google_sku)[0].json()["result"] == "rejected_refund_failed"
         fake_sales.fail_refund = False
         # ③ 주문·이벤트 없는 오래된 판매(알림이 끝내 안 온 것)
+        iap_skus(db_session, "g_pkg_other")
         orphan = fake_sales.add("g_pkg_other", 500, created=datetime.now(timezone.utc) - timedelta(hours=1))
         # 오래된 것으로 만든다
         db_session.execute(V8Event.__table__.update().values(created_at=datetime.now(timezone.utc) - timedelta(hours=1)))
@@ -1111,6 +1154,7 @@ class TestThirdReview:
         import app.api.v8 as v8mod
 
         old = datetime.now(timezone.utc) - timedelta(hours=1)
+        iap_skus(db_session, "g_pkg_other", "g_pkg_other2")
         taken = fake_sales.add("g_pkg_other", 500, created=old)
         preview = fake_sales.add("g_pkg_other", 500, created=old, stage="PREVIEW")
         free = fake_sales.add("g_pkg_other2", 500, created=old)
@@ -1135,6 +1179,7 @@ class TestThirdReview:
 
     def test_orphan_event_left_mid_refund_is_finished(self, client, db_session, fake_sales, admin_headers):
         """🟢 orphan 선점 기록 뒤 죽었으면(처리 안 된 orphan 이벤트) 재처리가 환불을 마무리한다."""
+        iap_skus(db_session, "g_pkg_other")
         sid = fake_sales.add("g_pkg_other", 500, created=datetime.now(timezone.utc) - timedelta(hours=1))
         ev_id = f"orphan:{VERSE}:{sid}"
         db_session.add(V8Event(event_id=ev_id, verse_id=VERSE, sale_id=sid, payload={
@@ -1332,6 +1377,7 @@ class TestFourthReview:
 
         monkeypatch.setattr(v8mod, "ORPHAN_LOCK_TIMEOUT", "200ms")
         old = datetime.now(timezone.utc) - timedelta(hours=1)
+        iap_skus(db_session, "g_pkg_busy", "g_pkg_free")
         busy = fake_sales.add("g_pkg_busy", 500, created=old)
         free = fake_sales.add("g_pkg_free", 500, created=old)
         holder = db_engine.connect()
@@ -1675,7 +1721,7 @@ class TestReprocessRobustness:
         p = make_product(db_session)
         o1 = intent(client, p).json()["orderId"]
         client.post(f"/api/v8/orders/{o1}/cancel", headers={"X-V8-Auth": game_token()})
-        o2 = intent(client, p, avatarAddress="0x" + "7" * 40).json()["orderId"]
+        o2 = intent(client, p, avatarAddress=AVATAR_2).json()["orderId"]
         _age_order(db_session, o1, 50)
         _age_order(db_session, o2, 45)
         sid = fake_sales.add(p.google_sku, 299, created=datetime.now(timezone.utc) - timedelta(minutes=41))
@@ -1807,7 +1853,7 @@ class TestIntentFixedPassSeason:
         db_session.commit()
         r = intent(client, p)
         assert r.status_code == 400 and r.json()["detail"]["code"] == "LIMIT", r.text
-        assert intent(client, p, avatarAddress="0x" + "5" * 40).status_code == 200  # 같은 계정 다른 아바타는 산다
+        assert intent(client, p, avatarAddress=AVATAR_2).status_code == 200  # 같은 계정 다른 아바타는 산다
         # 지난 시즌 구매는 세지 않는다
         season["window"] = type(season["window"])(37, season["window"].start, season["window"].end)
         r = intent(client, p, token=game_token(account=Account.create().address))  # 대기 주문 1개 규칙을 피해 다른 V8 계정으로
@@ -1821,7 +1867,7 @@ class TestIntentFixedPassSeason:
         r = intent(client, p)
         assert r.status_code == 503 and r.json()["detail"]["code"] == "SEASON_UNAVAILABLE"
         season["window"] = None
-        r = intent(client, p, avatarAddress="0x" + "6" * 40)
+        r = intent(client, p, avatarAddress=AVATAR_2)
         assert r.status_code == 400 and r.json()["detail"]["code"] == "NOT_BUYABLE"
 
 
@@ -1974,3 +2020,367 @@ class TestOrphanScanIsolation:
         assert fake_sales.refunds == []
         h = client.get("/api/admin/v8/health", headers=admin_headers).json()
         assert h["reprocess"]["stale"] is True, h  # 스캔을 못 한 실행은 성공으로 치지 않는다
+
+
+# ───────────────────────────────────────────── 여섯째 리뷰(12/10) — 요청자 증명·아바타 확인 · 같은 이벤트 동시 처리 · IAP 밖 판매
+
+
+def _mileage_product(db_session, sku="g_pkg_v8mile"):
+    return make_product(db_session, sku=sku, usd=None, vx=None, ptype=ProductType.MILEAGE, mileage=0, mileage_price=100)
+
+
+def _free_product(db_session, sku="g_pkg_v8free2"):
+    return make_product(db_session, sku=sku, usd=None, vx=None, ptype=ProductType.FREE, mileage=0)
+
+
+def _count(db_session, model, product):
+    db_session.expire_all()
+    return db_session.scalar(select(func.count(model.id)).where(model.product_id == product.id))
+
+
+class TestIntentRequesterAuth:
+    """🔴 intent 는 V8 게임 토큰(V8 계정)만 보고 몸통의 9c agent 를 믿었다 — 남의 agent 로 그 사람의 마일리지를 쓰거나 무료 한도를
+    가져갈 수 있었다(2026-12-07 /purchase/mileage 탈취와 같은 구조). 무료·마일리지는 요청자 증명을 늘 강제하고, 유도 관계·노드
+    소유는 결제 전에 강제한다."""
+
+    def test_cannot_spend_another_agents_mileage(self, client, db_session):
+        p = _mileage_product(db_session)
+        db_session.add(Mileage(agent_addr=AGENT, mileage=1000))
+        db_session.commit()
+        attacker = ec.generate_private_key(ec.SECP256K1())
+        # 공격자가 피해자 agent·아바타를 몸통에 적고 자기 키로 서명 — 자기 V8 계정이든 아니든
+        for token in (game_token(), game_token(account=Account.create().address)):
+            r = intent(client, p, token=token, auth=requester_token(attacker))
+            assert r.status_code == 403 and r.json()["detail"]["code"] == "REQUESTER_FORBIDDEN", r.text
+        # 공격자 agent 를 서명자로, 피해자 아바타로 받으려는 시도 — 아바타가 공격자 agent 의 유도 주소가 아니다
+        r = intent(client, p, agentAddress=_key_address(attacker), auth=requester_token(attacker))
+        assert r.status_code == 400 and r.json()["detail"]["code"] == "AVATAR_NOT_DERIVED", r.text
+        assert db_session.scalar(select(Mileage).where(Mileage.agent_addr == AGENT)).mileage == 1000
+        assert _count(db_session, Receipt, p) == 0 and _count(db_session, V8Order, p) == 0
+        client.send_mock.assert_not_called()
+        # 본인 서명이면 차감·지급
+        r = intent(client, p)
+        assert r.status_code == 200 and r.json()["status"] == "DELIVERED", r.text
+        db_session.expire_all()
+        assert db_session.scalar(select(Mileage).where(Mileage.agent_addr == AGENT)).mileage == 900
+        client.send_mock.assert_called_once()
+
+    def test_free_and_mileage_require_auth_regardless_of_setting(self, client, db_session, v8_config, monkeypatch):
+        monkeypatch.setattr(v8_config, "require_requester_auth_for_purchase", False)
+        db_session.add(Mileage(agent_addr=AGENT, mileage=1000))
+        db_session.commit()
+        expired = requester_token(AGENT_KEY, iat=int(time.time()) - 7200)
+        for p in (_free_product(db_session), _mileage_product(db_session)):
+            for auth in (None, "Bearer not.a.token", expired):
+                r = intent(client, p, auth=auth)
+                assert r.status_code == 401 and r.json()["detail"]["code"] == "REQUESTER_UNAUTHORIZED", (auth, r.text)
+            assert _count(db_session, Receipt, p) == 0 and _count(db_session, V8Order, p) == 0
+        client.send_mock.assert_not_called()
+        db_session.expire_all()
+        assert db_session.scalar(select(Mileage).where(Mileage.agent_addr == AGENT)).mileage == 1000
+
+    def test_paid_follows_the_setting(self, client, db_session, v8_config, monkeypatch):
+        """유료는 결제자가 V8 계정이다 — 요청자 증명은 설정(require_requester_auth_for_purchase)을 따른다(기본 꺼짐 = 로그만)."""
+        monkeypatch.setattr(v8_config, "require_requester_auth_for_purchase", False)
+        assert intent(client, make_product(db_session, sku="g_pkg_v8p1"), auth=None).status_code == 200
+        monkeypatch.setattr(v8_config, "require_requester_auth_for_purchase", True)
+        p = make_product(db_session, sku="g_pkg_v8p2")
+        r = intent(client, p, auth=None)
+        assert r.status_code == 401 and r.json()["detail"]["code"] == "REQUESTER_UNAUTHORIZED", r.text
+        r = intent(client, p, auth=requester_token(ec.generate_private_key(ec.SECP256K1())))
+        assert r.status_code == 403 and r.json()["detail"]["code"] == "REQUESTER_FORBIDDEN", r.text
+        assert _count(db_session, V8Order, p) == 0
+        assert intent(client, p).status_code == 200
+
+    def test_token_is_passed_through_to_the_free_endpoint(self, client, db_session, v8_config, monkeypatch):
+        """intent 가 /free 본체를 직접 부를 때 Authorization 을 넘긴다 — 안 넘기면 안쪽 확인이 늘 '증명 없음'(설정을 켜면 401)."""
+        import app.api.purchase as pm
+
+        monkeypatch.setattr(v8_config, "require_requester_auth_for_purchase", True)
+        seen = []
+        real = pm.check_requester
+
+        def spy(authorization, agent, **kw):
+            seen.append((kw["endpoint"], authorization))
+            return real(authorization, agent, **kw)
+
+        monkeypatch.setattr(pm, "check_requester", spy)
+        auth = requester_token(AGENT_KEY)
+        r = intent(client, _free_product(db_session), auth=auth)
+        assert r.status_code == 200 and r.json()["status"] == "DELIVERED", r.text
+        assert seen == [("POST /purchase/free", auth)]
+
+    def test_non_derived_avatar_rejected_before_payment(self, client, db_session):
+        paid, free = make_product(db_session), _free_product(db_session)
+        for avatar in ("0x" + "4" * 40, derive_avatar_address("0x" + "2" * 40, 0)):  # 아무 주소 · 다른 agent 의 아바타
+            for p in (paid, free):
+                r = intent(client, p, avatarAddress=avatar)
+                assert r.status_code == 400 and r.json()["detail"]["code"] == "AVATAR_NOT_DERIVED", r.text
+        for p in (paid, free):
+            assert _count(db_session, V8Order, p) == 0 and _count(db_session, Receipt, p) == 0
+        client.send_mock.assert_not_called()
+
+    def test_paid_checks_avatar_owner_on_node_before_payment(self, client, db_session):
+        import app.api.purchase as pm
+        from shared.enums import PlanetID
+
+        p = make_product(db_session)
+        for answer, status, code in [(pm.AVATAR_NOT_OWNED, 403, "AVATAR_NOT_OWNED"),
+                                     (pm.AVATAR_NOT_FOUND, 400, "AVATAR_NOT_FOUND"),
+                                     (f"{pm.AVATAR_LOOKUP_FAILED} :: ReadTimeout", 503, "AVATAR_LOOKUP_FAILED")]:
+            with patch("app.api.purchase.verify_avatar_owner_of", return_value=answer) as owner:
+                r = intent(client, p)
+            assert r.status_code == status and r.json()["detail"]["code"] == code, r.text
+            owner.assert_called_once_with(PlanetID(PLANET.encode()), AGENT, AVATAR)
+        assert _count(db_session, V8Order, p) == 0
+        r = intent(client, p)  # 본인 소유(픽스처)면 주문
+        assert r.status_code == 200 and r.json()["status"] == "PENDING", r.text
+
+
+def _set_claim(db_session, event_id, token, age_seconds=0):
+    db_session.execute(V8Event.__table__.update().where(V8Event.event_id == event_id).values(
+        result=f"delivering:{token}", updated_at=datetime.now(timezone.utc) - timedelta(seconds=age_seconds)))
+    db_session.commit()
+
+
+class TestDeliveryClaim:
+    """🟡 같은 이벤트를 두 처리기가 동시에 처리 — 영수증 INSERT 커밋에서 잠금이 풀린 뒤 발행 표시 전 구간에 두 번째가 같은 영수증을
+    이어 받아(resume) 마일리지 이중 적립·시즌패스 지급+환불이 날 수 있었다. 이벤트를 조건부 UPDATE 로 선점한다."""
+
+    def _transient_once(self, monkeypatch):
+        import app.api.purchase as pm
+
+        real = pm.check_required_level
+        state = {"n": 0}
+
+        def flaky(sess, receipt, product):
+            state["n"] += 1
+            if state["n"] == 1:
+                raise RuntimeError("node hiccup")  # 영수증 INSERT 뒤·발행 표시 전의 일시 오류
+            return real(sess, receipt, product)
+
+        monkeypatch.setattr(pm, "check_required_level", flaky)
+
+    def test_fresh_claim_blocks_and_stale_claim_is_taken_over(self, client, db_session, fake_sales, monkeypatch):
+        p = make_product(db_session)
+        oid = intent(client, p).json()["orderId"]
+        sid = fake_sales.add(p.google_sku, 299)
+        self._transient_once(monkeypatch)
+        body = {"purchaseId": int(sid), "clientReference": oid}
+        eid = str(uuid4())
+        w, _ = webhook_request(client, sku=p.google_sku, event_id=eid, extra=body)
+        assert w.status_code == 503 and w.json()["result"] == "delivery_error", w.text
+        ev = db_session.scalar(select(V8Event).where(V8Event.event_id == eid))
+        db_session.refresh(ev)
+        assert ev.result is None and ev.processed_at is None  # 일시 오류는 자기 선점을 지운다(재시도가 유예를 안 기다림)
+
+        _set_claim(db_session, eid, "other-handler")  # 다른 처리기가 방금 선점
+        w, _ = webhook_request(client, sku=p.google_sku, event_id=eid, extra=body)
+        assert w.status_code == 503 and w.json()["result"] == "delivery_in_progress", w.text
+        client.send_mock.assert_not_called()
+        db_session.refresh(ev)
+        assert ev.result == "delivering:other-handler"  # 남의 선점은 건드리지 않는다
+
+        _set_claim(db_session, eid, "other-handler", age_seconds=300)  # 그 처리기가 죽었다(유예 지남) → 넘겨받는다
+        w, _ = webhook_request(client, sku=p.google_sku, event_id=eid, extra=body)
+        assert w.status_code == 200 and w.json()["result"] == "delivered", w.text
+        client.send_mock.assert_called_once()
+        assert db_session.scalar(select(Mileage).where(Mileage.agent_addr == AGENT)).mileage == 48
+
+    def test_claim_lost_before_publish_does_not_publish(self, client, db_session, fake_sales, monkeypatch):
+        """선점을 넘겨받긴 뒤에도 앞 처리기는 발행 직전 확인(_check_v8_claim)에서 멈춘다."""
+        import app.api.purchase as pm
+
+        p = make_product(db_session)
+        oid = intent(client, p).json()["orderId"]
+        sid = fake_sales.add(p.google_sku, 299)
+        eid = str(uuid4())
+        real = pm.check_required_level
+        state = {"n": 0}
+
+        def taken_over(sess, receipt, product):
+            state["n"] += 1
+            if state["n"] == 1:  # 이 처리기가 멈춘 사이 다른 처리기가 선점을 가져갔다
+                sess.execute(V8Event.__table__.update().where(V8Event.event_id == eid)
+                             .values(result="delivering:newer-handler"))
+            return real(sess, receipt, product)
+
+        monkeypatch.setattr(pm, "check_required_level", taken_over)
+        body = {"purchaseId": int(sid), "clientReference": oid}
+        w, _ = webhook_request(client, sku=p.google_sku, event_id=eid, extra=body)
+        assert w.status_code == 503 and w.json()["result"] == "delivery_in_progress", w.text
+        client.send_mock.assert_not_called()
+        r = db_session.scalar(select(Receipt).where(Receipt.order_id == f"v8:{VERSE}:{sid}"))
+        assert r.tx_status is None and not pm.v8_publish_attempted(r)
+        w, _ = webhook_request(client, sku=p.google_sku, event_id=eid, extra=body)
+        assert w.status_code == 200 and w.json()["result"] == "delivered", w.text
+        client.send_mock.assert_called_once()
+
+
+class TestTwoHandlersRace:
+    """같은 이벤트를 **두 커넥션**에서 동시에 — 첫 처리기를 영수증 INSERT 뒤·발행 전에 세워 두고 두 번째를 끝까지 돌린다.
+    고치기 전에는 두 번째가 같은 영수증을 이어 받아 발행하고, 첫째도 이어서 발행해 지급 메시지 2번·마일리지 2번이었다."""
+
+    def test_same_event_from_two_connections_delivers_once(self, db_engine, v8_config, fake_sales, monkeypatch):
+        import threading
+
+        from sqlalchemy import delete
+        from sqlalchemy.orm import Session
+
+        import app.api.purchase as pm
+        from app.api.v8 import process_event
+
+        key = ec.generate_private_key(ec.SECP256K1())
+        agent = _key_address(key)
+        avatar = derive_avatar_address(agent, 0)
+        account = Account.create().address.lower()
+        sku = f"g_pkg_v8race{uuid4().hex[:8]}"
+        eid = f"race-{uuid4()}"
+        setup = Session(db_engine)
+        product_id = order_id = None
+        try:
+            p = Product(name=sku, google_sku=sku, apple_sku=sku + "_a", apple_sku_k=sku + "_k", product_type=ProductType.IAP,
+                        active=True, size=ProductAssetUISize.ONE_BY_ONE, path=f"test/{sku}.png", l10n_key=sku.upper(),
+                        mileage=48)
+            setup.add(p)
+            setup.commit()
+            product_id = p.id
+            order = V8Order(verse_id=VERSE, v8_account=account, product_id=p.id, sku=sku, agent_addr=agent,
+                            avatar_addr=avatar, planet_id=PLANET, price_vx=299, status=V8OrderStatus.PENDING,
+                            expires_at=datetime.now(timezone.utc) + timedelta(minutes=30))
+            setup.add(order)
+            setup.commit()
+            order_id, order_uuid = order.id, str(order.uuid)
+            sid = fake_sales.add(sku, 299, account=account)
+            body = {"eventId": eid, "eventType": "vx_shop.purchase", "verseId": VERSE, "account": account,
+                    "productId": sku, "quantity": 1, "stage": "PROD", "timestamp": int(time.time()),
+                    "purchaseId": int(sid), "clientReference": order_uuid}
+
+            reached, release = threading.Event(), threading.Event()
+            real_level = pm.check_required_level
+
+            def paused(sess, receipt, product):
+                if threading.current_thread().name == "handler-a":
+                    reached.set()
+                    assert release.wait(20)
+                return real_level(sess, receipt, product)
+
+            monkeypatch.setattr(pm, "check_required_level", paused)
+            send = patch.object(pm, "send_to_worker", return_value="task-1")
+            send_mock = send.start()
+            results = {}
+
+            def run_a():
+                s = Session(db_engine)
+                try:
+                    r = process_event(s, dict(body))
+                    results["a"] = (r.status_code, json.loads(r.body)["result"])
+                except Exception as e:  # noqa: BLE001
+                    results["a"] = ("raised", repr(e))
+                finally:
+                    s.close()
+
+            try:
+                t = threading.Thread(target=run_a, name="handler-a")
+                t.start()
+                assert reached.wait(20), "handler A never reached the pause point"
+                sb = Session(db_engine)
+                try:
+                    rb = process_event(sb, dict(body))
+                    results["b"] = (rb.status_code, json.loads(rb.body)["result"])
+                finally:
+                    sb.close()
+                release.set()
+                t.join(30)
+            finally:
+                release.set()
+                send.stop()
+
+            assert results["b"] == (503, "delivery_in_progress"), results
+            assert results["a"] == (200, "delivered"), results
+            assert send_mock.call_count == 1
+            check = Session(db_engine)
+            try:
+                assert check.scalar(select(Mileage.mileage).where(Mileage.agent_addr == agent)) == 48
+                assert check.scalar(select(func.count(Receipt.id)).where(Receipt.product_id == product_id)) == 1
+                assert check.get(V8Order, order_id).status == V8OrderStatus.DELIVERED
+                # 세 번째(늦은 재전달)는 이미 처리된 이벤트
+                r3 = process_event(check, dict(body))
+                assert json.loads(r3.body) == {"result": "delivered", "duplicate": True}
+            finally:
+                check.close()
+        finally:
+            setup.rollback()
+            setup.execute(delete(V8Event).where(V8Event.event_id == eid))
+            if order_id is not None:
+                setup.execute(delete(V8Order).where(V8Order.id == order_id))
+            if product_id is not None:
+                setup.execute(delete(Receipt).where(Receipt.product_id == product_id))
+                setup.execute(delete(Product).where(Product.id == product_id))
+            setup.execute(delete(Mileage).where(Mileage.agent_addr == agent))
+            setup.commit()
+            setup.close()
+
+
+class TestManualReprocessLock:
+    def test_manual_run_takes_the_scheduled_lock(self, client, db_session, fake_sales, admin_headers, db_engine):
+        """🟡 수동 재처리(dry_run=false)도 정기 실행과 같은 advisory lock — 겹쳐 같은 항목을 두 번 처리하지 않는다. 드라이런은 잠금 없이."""
+        import app.api.v8 as v8mod
+        from sqlalchemy import text as sqltext
+
+        p = make_product(db_session)
+        sid = fake_sales.add(p.google_sku, 299, created=datetime.now(timezone.utc) - timedelta(hours=1))
+        hb_before = db_session.scalar(select(V8Event.processed_at).where(V8Event.event_id == "v8:reprocess:heartbeat"))
+        with db_engine.connect() as holder:
+            assert holder.execute(sqltext("SELECT pg_try_advisory_lock(hashtext(:k))"), {"k": v8mod.REPROCESS_LOCK_KEY}).scalar()
+            try:
+                r = _reprocess(client, admin_headers, dry_run=False)
+                assert r["skipped"] == "already_running" and fake_sales.refunds == [], r
+                dry = _reprocess(client, admin_headers, dry_run=True)
+                assert [a["action"] for a in dry["actions"]] == ["refund_orphan"], dry
+            finally:
+                holder.execute(sqltext("SELECT pg_advisory_unlock(hashtext(:k))"), {"k": v8mod.REPROCESS_LOCK_KEY})
+        r = _reprocess(client, admin_headers, dry_run=False)
+        assert [(a["action"], a["result"]) for a in r["actions"]] == [("refund_orphan", "refunded")], r
+        assert fake_sales.refunds == [sid]
+        db_session.expire_all()
+        # 수동 실행은 정기 실행 성공 기록(heartbeat)을 쓰지 않는다
+        assert db_session.scalar(select(V8Event.processed_at).where(V8Event.event_id == "v8:reprocess:heartbeat")) == hb_before
+
+
+class TestNonIapSales:
+    """🟡 IAP 상품 SKU 가 아닌 판매(같은 verse 상점의 다른 항목)는 이 IAP 가 환불할 판매가 아니다 — 보고만."""
+
+    SKU = "vx_shop_hat01"  # Product.google_sku 에 없는 V8 상점 항목
+
+    def test_orphan_non_iap_sale_is_reported_not_refunded(self, client, db_session, fake_sales, admin_headers):
+        sid = fake_sales.add(self.SKU, 500, created=datetime.now(timezone.utc) - timedelta(hours=1))
+        for _ in range(2):  # 다음 실행에서도 환불하지 않는다
+            run = _reprocess(client, admin_headers, dry_run=False, scheduled="true")
+            assert [(a["action"], a["saleId"], a.get("result")) for a in run["actions"]] == [("not_iap_sku", sid, None)], run
+        assert fake_sales.refunds == []
+        assert db_session.scalar(select(func.count(V8Event.id)).where(V8Event.sale_id == sid)) == 0
+        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
+        assert h["ok"] is False and [(x["saleId"], x["productId"]) for x in h["nonIapSales"]] == [(sid, self.SKU)], h
+
+    def test_webhook_for_non_iap_sale_is_reported_not_refunded(self, client, db_session, fake_sales, admin_headers):
+        sid = fake_sales.add(self.SKU, 500, created=datetime.now(timezone.utc) - timedelta(hours=1))
+        w, eid = webhook_request(client, sku=self.SKU, extra={"purchaseId": int(sid)})
+        assert w.status_code == 200 and w.json()["result"] == "not_iap_sku", w.text
+        assert fake_sales.refunds == []
+        ev = db_session.scalar(select(V8Event).where(V8Event.event_id == eid))
+        assert ev.processed_at is not None and ev.sale_id == sid  # 판매를 이 이벤트에 남겨 알림 미도착 스캔이 다시 안 본다
+        run = _reprocess(client, admin_headers, dry_run=False, scheduled="true")
+        assert run["actions"] == [], run
+        h = client.get("/api/admin/v8/health", headers=admin_headers).json()
+        assert h["ok"] is False and [(x["eventId"], x["saleId"]) for x in h["nonIapSales"]] == [(eid, sid)], h
+
+    def test_inactive_iap_product_sale_is_still_refunded(self, client, db_session, fake_sales, admin_headers):
+        """판매 뒤에 꺼진 IAP 상품은 여전히 IAP 상품 — 주문 없는 판매는 예전대로 환불."""
+        p = make_product(db_session, sku="g_pkg_v8off")
+        p.active = False
+        db_session.commit()
+        sid = fake_sales.add(p.google_sku, 299, created=datetime.now(timezone.utc) - timedelta(hours=1))
+        run = _reprocess(client, admin_headers, dry_run=False)
+        assert [(a["action"], a["result"]) for a in run["actions"]] == [("refund_orphan", "refunded")], run
+        assert fake_sales.refunds == [sid]

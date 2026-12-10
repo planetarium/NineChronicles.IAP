@@ -4,6 +4,7 @@
 필수 env: API_PG_DSN(이름에 'test' 가 든 로컬 DB), API_V8_WEBHOOK_SECRET, API_V8_GAME_TOKEN_SIGNER, API_V8_VERSES,
           API_V8_API_BASE(가짜 V8 서버). 나머지 필수 설정은 더미로 채운다.
 지급 요청은 GRANT_LOG(기본 /tmp/v8_grants.jsonl)에 한 줄씩 남는다 — e2e 가 이것으로 "지급 요청까지" 확인한다.
+헤드리스도 없으므로 아바타 소유 확인(purchase.verify_avatar_owner_of)은 늘 "본인 소유"로 답한다.
 사용: PYTHONPATH=apps/api:apps/shared apps/api/.venv/bin/python scripts/v8/local_api.py --port 8010
 """
 import argparse
@@ -49,6 +50,14 @@ def main():
         return "fake-task-id"
 
     purchase.send_to_worker = fake_send_to_worker
+
+    # 노드 대역 — 로컬엔 헤드리스가 없다. 아바타 소유 확인(무료·마일리지 지급 전, /api/v8/intent 결제 전)은 유도 관계만 보고
+    #   통과시킨다(intent 는 유도 관계를 따로 강제한다). 실제 소유 확인은 인터널에서 본다.
+    def fake_verify_avatar_owner_of(planet_id, agent_addr, avatar_addr):
+        print(f"[local-api] 아바타 소유 확인(대역) {agent_addr} {avatar_addr}", flush=True)
+        return None
+
+    purchase.verify_avatar_owner_of = fake_verify_avatar_owner_of
     uvicorn.run(iap_main.app, host="127.0.0.1", port=a.port, log_level="warning")
 
 

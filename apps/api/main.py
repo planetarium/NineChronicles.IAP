@@ -153,7 +153,8 @@ if config.v8_cors_origins:
         CORSMiddleware,
         allow_origins=config.v8_cors_origins,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["content-type", "x-v8-auth", "x-iap-packagename"],
+        # authorization: /api/v8/intent 의 요청자 증명(ES256K 유저 토큰 — app/requester_auth.py)
+        allow_headers=["content-type", "x-v8-auth", "x-iap-packagename", "authorization"],
         allow_credentials=False,
     )
 

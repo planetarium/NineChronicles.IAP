@@ -27,21 +27,21 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Optional
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import requests
 import structlog
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
-from shared._graphql import GQL
+from shared._graphql import create_headless_token
 from shared.enums import PackageName, PlanetID, ProductType, ReceiptStatus, Store, V8OrderStatus
 from shared.models.product import Price, Product, fixed_pass_kind, is_season_pass_product
 from shared.models.receipt import Receipt
 from shared.models.user import AvatarLevel
 from shared.models.v8 import V8Event, V8Order
 from shared.schemas.receipt import FreeReceiptSchema, ReceiptSchema
-from shared.utils.address import format_addr
+from shared.utils.address import format_addr, is_derived_avatar
 from shared.utils.v8 import (
     V8AuthError,
     _parse_dt as _v8_dt,
@@ -60,6 +60,7 @@ from starlette.responses import JSONResponse
 from app.catalog import in_cash_catalog
 from app.config import config
 from app.dependencies import session
+from app.requester_auth import check_requester
 from app.utils import get_purchase_count, verify_token
 from app.v8_client import get_v8_sales_client
 
@@ -118,16 +119,22 @@ def _avatar_level(sess, planet_id: str, agent: str, avatar: str) -> int:
         select(AvatarLevel).where(AvatarLevel.avatar_addr == avatar, AvatarLevel.planet_id == planet_id.encode())
     )
     level = cached.level if cached else -1
+    from app.api.purchase import AVATAR_LEVEL_QUERY  # 순환 임포트 회피
+
     try:
         gql_url = config.converted_gql_url_map[PlanetID(planet_id.encode())]
-        gql = GQL(gql_url, jwt_secret=config.headless_jwt_secret)
+        # 주소는 variables 로(질의 문자열에 끼우지 않는다), 토큰은 직접 만든다 — `GQL(...)` 생성자는 timeout 없는
+        #   스키마 introspection 을 한다(purchase.fetch_avatar_level 과 같은 방식).
         resp = requests.post(
             gql_url,
-            json={"query": f'{{ stateQuery {{ avatar (avatarAddress: "{avatar}") {{ level }} }} }}'},
-            headers={"Authorization": f"Bearer {gql.create_token()}"},
+            json={"query": AVATAR_LEVEL_QUERY, "variables": {"avatarAddress": avatar}},
+            headers={"Authorization": f"Bearer {create_headless_token(config.headless_jwt_secret)}"},
             timeout=1,
         )
-        level = max(level, int(resp.json()["data"]["stateQuery"]["avatar"]["level"]))
+        fetched = resp.json()["data"]["stateQuery"]["avatar"]["level"]
+        if isinstance(fetched, bool) or not isinstance(fetched, int):
+            raise ValueError(f"unexpected level {fetched!r}")
+        level = max(level, fetched)
     except Exception as e:  # noqa: BLE001 — 조회 실패는 캐시 값으로(웹훅 단계에서 한 번 더 본다)
         logger.warning(f"[V8] avatar level lookup failed :: {e}")
     return level
@@ -187,13 +194,62 @@ class V8IntentRequest(BaseModel):
     planetId: str
 
 
+INTENT_ENDPOINT = "POST /v8/intent"
+
+
+def _check_intent_requester(authorization: Optional[str], agent: str, *, enforce: bool) -> None:
+    """요청자가 agent 의 주인인가(main 의 요청자 증명 — app/requester_auth.py, `Authorization: Bearer <ES256K 유저 토큰>`).
+    V8 게임 토큰(X-V8-Auth)은 V8 계정만 증명하고 9c agent 는 증명하지 않는다 — 9c agent 는 몸통에 적은 값일 뿐이다.
+    실패를 intent 의 오류 모양({code, message})으로 바꾼다."""
+    try:
+        check_requester(authorization, agent, enforce=enforce, endpoint=INTENT_ENDPOINT)
+    except HTTPException as e:
+        code = "REQUESTER_FORBIDDEN" if e.status_code == 403 else "REQUESTER_UNAUTHORIZED"
+        raise _error(e.status_code, code, str(e.detail))
+
+
+def _check_intent_avatar(sess, planet: str, agent: str, avatar: str) -> None:
+    """결제 **전에** 지급 대상 아바타가 이 agent 의 것인지 확인한다(유료·무료·마일리지 모두).
+    - 유도 관계(lib9c `avatar-state-{slot}`, 슬롯 0~2): 웹 클라는 유도 주소로만 아바타를 만든다 → 설정과 무관하게 강제.
+    - 노드 소유 확인(purchase.verify_avatar_owner_of): 없는 아바타면 결제 뒤 지급 tx 가 실패하고, 남의 아바타면 그 agent 의
+      한도를 쓰게 된다. 조회 실패도 결제 창을 열지 않는다(503 — 다시 시도).
+    노드를 부르는 동안 DB 연결을 쥐지 않게 먼저 읽기 트랜잭션을 끝낸다(지금까지 SELECT 만 했다)."""
+    import app.api.purchase as purchase_mod  # 순환 임포트 회피 + 시험이 purchase.verify_avatar_owner_of 를 바꿔 끼운다
+
+    if not is_derived_avatar(agent, avatar):
+        logger.warning(f"[V8_INTENT_AVATAR_REJECTED] not derived :: agent={agent} avatar={avatar} planet={planet}")
+        raise _error(400, "AVATAR_NOT_DERIVED", "avatar address is not derived from agent address")
+    try:
+        pid = PlanetID(planet.encode())
+    except ValueError:
+        raise _error(400, "PLANET_NOT_ALLOWED", f"unknown planet {planet}")
+    sess.rollback()
+    owner_error = purchase_mod.verify_avatar_owner_of(pid, agent, avatar)
+    if not owner_error:
+        return
+    logger.warning(f"[V8_INTENT_AVATAR_REJECTED] {owner_error} :: agent={agent} avatar={avatar} planet={planet}")
+    if owner_error.startswith(purchase_mod.AVATAR_LOOKUP_FAILED):
+        raise _error(503, "AVATAR_LOOKUP_FAILED", "could not verify the avatar, try again")
+    if owner_error == purchase_mod.AVATAR_NOT_OWNED:
+        raise _error(403, "AVATAR_NOT_OWNED", owner_error)
+    raise _error(400, "AVATAR_NOT_FOUND", owner_error)
+
+
 @router.post("/intent", response_model=V8OrderSchema)
 def create_intent(
     body: V8IntentRequest,
     x_v8_auth: Annotated[Optional[str], Header()] = None,
+    authorization: Annotated[Optional[str], Header()] = None,
     sess=Depends(session),
+    # FastAPI 는 타입이 `Request` 인 것으로 주입한다(purchase.free_product 와 같은 주의).
+    request: Request = None,
 ):
-    """결제 창을 열기 전에 주문을 만든다(누구·어느 아바타·어느 플래닛). 무료·마일리지 상품은 여기서 바로 지급한다."""
+    """결제 창을 열기 전에 주문을 만든다(누구·어느 아바타·어느 플래닛). 무료·마일리지 상품은 여기서 바로 지급한다.
+
+    인증 둘: `X-V8-Auth`(V8 게임 토큰 — V8 계정)와 `Authorization`(요청자 증명 — 9c agent 의 ES256K 유저 토큰,
+    app/requester_auth.py). 무료·마일리지 상품은 요청자 증명을 **설정과 무관하게 늘 강제**한다(2026-12-07 남의 agent
+    마일리지 탈취와 같은 구조 — 이 경로는 새 웹 클라이언트만 써서 유예가 필요 없다). 유료는 결제자가 V8 계정이라
+    `require_requester_auth_for_purchase` 설정을 따른다(기본 꺼짐 — 로그만). 아바타 유도 관계·노드 소유는 모두 강제."""
     cred = _credential(x_v8_auth)
     if not config.v8_payment_enabled:
         raise _error(503, "DISABLED", "V8 payment is disabled")
@@ -224,17 +280,25 @@ def create_intent(
         # 게임 상점(GET /api/product)에 안 실리는 상품 — 꺼진 카테고리뿐이거나 포인트샵 전용(app/catalog.py)
         raise _error(400, "NOT_IN_CATALOG", f"product {product.id} is not listed in the shop catalog")
 
-    # 무료·마일리지: 결제가 없다 — 기존 /purchase/free·/mileage 본체를 store=V8 로(포탈·무인증 경로를 거치지 않는다)
-    if product.product_type in (ProductType.FREE, ProductType.MILEAGE):
+    free_like = product.product_type in (ProductType.FREE, ProductType.MILEAGE)
+    _check_intent_requester(authorization, agent, enforce=free_like or config.require_requester_auth_for_purchase)
+    product_type, sku = product.product_type, product.google_sku
+    _check_intent_avatar(sess, planet, agent, avatar)  # 노드 조회 전에 트랜잭션을 끝낸다 — product 는 다시 읽힌다
+
+    # 무료·마일리지: 결제가 없다 — 기존 /purchase/free·/mileage 본체를 store=V8 로(포탈·무인증 경로를 거치지 않는다).
+    #   요청자 증명·요청 IP 를 그대로 넘긴다(직접 부르면 기본값 None 이라 안쪽 확인이 늘 "증명 없음"이 된다).
+    if free_like:
         from app.api.purchase import free_product, mileage_product  # 순환 임포트 회피
 
-        fn = free_product if product.product_type == ProductType.FREE else mileage_product
+        fn = free_product if product_type == ProductType.FREE else mileage_product
         try:
             receipt = fn(
-                FreeReceiptSchema(sku=product.google_sku, agentAddress=agent, avatarAddress=avatar,
+                FreeReceiptSchema(sku=sku, agentAddress=agent, avatarAddress=avatar,
                                   store=config.v8_store, planetId=planet),
                 x_iap_packagename=PackageName.NINE_CHRONICLES_V8,
+                authorization=authorization,
                 sess=sess,
+                request=request,
             )
         except ValueError as e:
             raise _error(400, "REJECTED", str(e))
@@ -450,6 +514,15 @@ def _finish(sess, event_id: str, result: str, order_pk: Optional[int] = None, sa
 
 
 MATCHABLE = (V8OrderStatus.PENDING, V8OrderStatus.CANCELED, V8OrderStatus.EXPIRED)
+#: IAP 상품이 아닌 V8 판매(같은 verse 상점에 IAP 동기화 밖 항목이 올라가 팔림) — 지급할 수도, 우리가 환불할 판매도 아니다.
+#:   이벤트 result·재처리 action 으로 남기고 health `nonIapSales` 로 보고만 한다.
+NOT_IAP_SKU = "not_iap_sku"
+
+
+def _is_iap_sku(sess, sku: str) -> bool:
+    """V8 productId 가 IAP 상품 SKU(= Product.google_sku — V8 상점 동기화 규칙)인가. 꺼졌거나 기간이 끝난 상품도 IAP 상품이다
+    (판매 뒤에 꺼졌을 수 있다 — 그런 판매는 예전대로 주문 대조·환불한다)."""
+    return bool(sku) and sess.scalar(select(Product.id).where(Product.google_sku == sku).limit(1)) is not None
 #: 예전 본문(purchaseId 없음)이 주문 없이 판매를 고를 때, 알림 시각보다 이만큼 넘게 뒤에 생긴 판매는 붙이지 않는다(시계 차 여유).
 SALE_AFTER_EVENT_TOLERANCE_SECONDS = 120
 
@@ -523,6 +596,47 @@ def _match_order(sess, account: str, sku: str, event_ts: datetime, verse_id: Opt
         .order_by((V8Order.status != V8OrderStatus.PENDING).asc(), V8Order.created_at.asc())
         .limit(1)
     )
+
+
+def _claim_delivery(sess, event_id: str, token: str) -> bool:
+    """이 이벤트의 지급을 선점한다 — 조건부 UPDATE 의 rowcount 로(`v8_event.result = "delivering:<token>"`).
+
+    같은 이벤트를 두 처리기(g2-sync 재시도·운영 재처리·정기 재처리)가 동시에 처리하면, 지급 경로의 영수증 단위 xact 잠금은
+    영수증 INSERT 커밋에서 풀리고 발행 표시(`_mark_v8_publish`)는 그 뒤라, 두 번째가 같은 영수증을 이어 받아(resume) 마일리지
+    이중 적립·시즌패스 지급+환불이 날 수 있었다. 그래서 `_request_product` 에 들어가기 **전에** 이벤트를 선점한다:
+    - 처리 안 된 이벤트이고, 선점이 없거나 `V8_CLAIM_GRACE_SECONDS` 보다 오래된 경우에만 성공한다(처리기가 죽었으면 넘겨받는다).
+    - 호출한 쪽이 커밋한다 — 새 이벤트는 주문 PAID 전환과 같은 커밋이다.
+    - 선점한 처리기는 발행 직전(`purchase._check_v8_claim`)에 이벤트 행을 잠그고 선점이 아직 자기 것인지 다시 본다 → 유예가 지나
+      넘겨받은 뒤에도 앞 처리기가 발행하지 않는다.
+    - 끝(`_finish`)은 결과로 덮어쓰고, 일시 오류로 끝나면 `_release_claim` 이 자기 선점만 지운다."""
+    from app.api.purchase import V8_CLAIM_GRACE_SECONDS, V8_CLAIM_PREFIX
+
+    now = _now()
+    t = V8Event.__table__
+    return bool(sess.execute(
+        t.update()
+        .where(
+            t.c.event_id == event_id,
+            t.c.processed_at.is_(None),
+            or_(t.c.result.is_(None), ~t.c.result.startswith(V8_CLAIM_PREFIX),
+                t.c.updated_at < now - timedelta(seconds=V8_CLAIM_GRACE_SECONDS)),
+        )
+        .values(result=f"{V8_CLAIM_PREFIX}{token}", updated_at=now)
+    ).rowcount)
+
+
+def _release_claim(sess, event_id: str, token: str) -> None:
+    """자기 선점만 지우고 커밋한다(다른 처리기가 넘겨받았으면 그대로). 실패해도 유예 뒤 넘겨받을 수 있어 삼킨다."""
+    from app.api.purchase import V8_CLAIM_PREFIX
+
+    t = V8Event.__table__
+    try:
+        sess.execute(t.update().where(t.c.event_id == event_id, t.c.result == f"{V8_CLAIM_PREFIX}{token}")
+                     .values(result=None))
+        sess.commit()
+    except Exception as e:  # noqa: BLE001
+        sess.rollback()
+        logger.warning(f"[V8_WEBHOOK] claim release failed event={event_id} :: {type(e).__name__}")
 
 
 def handle_webhook(raw: bytes, headers: dict, sess) -> JSONResponse:
@@ -633,6 +747,13 @@ def process_event(sess, body: dict) -> JSONResponse:
     else:
         ref = _client_reference(body)
         purchase_id = _purchase_id(body)
+        if not _is_iap_sku(sess, sku):
+            # IAP 상품이 아닌 판매 — 이 IAP 가 지급하거나 환불할 판매가 아니다. 판매 id 가 있으면 이벤트에 남겨 알림 미도착 스캔이
+            #   다시 보지 않게 하고, 보고만 한다(health nonIapSales). 200 — V8 재시도 불필요
+            hold = purchase_id if purchase_id and not _used_sale_ids(sess, verse_id, [purchase_id]) else None
+            logger.error(f"[V8_NOT_IAP_SKU] event={event_id} sale={purchase_id} sku={sku} account={account} :: "
+                         "not an IAP product, not delivering or refunding")
+            return _finish(sess, event_id, NOT_IAP_SKU, sale_id=hold, **({"saleId": purchase_id} if purchase_id else {}))
         order, problem = _reference_order(sess, ref, verse_id, account, sku, event_ts)
         if problem:
             # 참조 주문이 이 결제(계정·상품·verse)의 것이 아니다 — 게임 버그거나 남의 주문 id. 지급도 환불도 하지 않고 운영 확인.
@@ -680,10 +801,16 @@ def process_event(sess, body: dict) -> JSONResponse:
         order.event_id = event_id
         event.order_id = order.id
         event.sale_id = sale_id
-        sess.commit()  # 잠금을 푼다 — 아래 지급은 영수증 단위 잠금을 따로 쥔다
 
+    # ④ 지급 선점 — 새 이벤트는 위 PAID 전환과 같은 커밋, 재시도는 여기서. 다른 처리기가 처리 중이면 503(V8·재처리가 다시 온다)
     order_pk = order.id
     order_uuid = str(order.uuid)
+    claim_token = uuid4().hex
+    if not _claim_delivery(sess, event_id, claim_token):
+        sess.rollback()
+        logger.warning(f"[V8_WEBHOOK] delivery in progress by another handler :: event={event_id} order={order_uuid}")
+        return JSONResponse(status_code=503, content={"result": "delivery_in_progress", "orderId": order_uuid})
+    sess.commit()  # 잠금을 푼다 — 아래 지급은 영수증 단위 잠금을 따로 쥔다
     receipt_schema = ReceiptSchema(
         data={
             "Store": "V8Payment",
@@ -707,11 +834,13 @@ def process_event(sess, body: dict) -> JSONResponse:
 
     order_key = receipt_schema.data["orderId"]
     delivery = V8Delivery(verse_id=verse_id, sale_id=sale_id, v8_account=account,
-                          expected_amount_vx=int(order.price_vx or 0), sales=sales)
+                          expected_amount_vx=int(order.price_vx or 0), sales=sales,
+                          event_id=event_id, claim_token=claim_token)
     try:
         receipt = _request_product(receipt_schema, x_iap_packagename=PackageName.NINE_CHRONICLES_V8, sess=sess, v8=delivery)
     except V8DeliveryInProgress as e:
         sess.rollback()
+        _release_claim(sess, event_id, claim_token)
         logger.warning(f"[V8_WEBHOOK] delivery in progress :: {e}")
         return JSONResponse(status_code=503, content={"result": "delivery_in_progress", "orderId": order_uuid})
     except V8NeedsReview as e:
@@ -747,6 +876,7 @@ def process_event(sess, body: dict) -> JSONResponse:
         order = sess.get(V8Order, order_pk)
         order.msg = f"delivery error, will retry: {e}"
         sess.commit()
+        _release_claim(sess, event_id, claim_token)  # 재시도가 유예를 기다리지 않게
         logger.error(f"[V8_WEBHOOK] delivery error :: {e}")
         return JSONResponse(status_code=503, content={"result": "delivery_error", "orderId": order_uuid})
 
@@ -876,7 +1006,8 @@ def _orderless_refund_failed(sess):
 
 
 @admin_router.get("/health")
-def v8_health(stale_minutes: int = 15, limit: int = 50, reprocess_stale_minutes: int = 30, sess=Depends(session)):
+def v8_health(stale_minutes: int = 15, limit: int = 50, reprocess_stale_minutes: int = 30, non_iap_hours: int = 24,
+              sess=Depends(session)):
     """경보용 조회(정기 작업이 부른다). 0 이 아니면 운영 확인:
     - 정기 재처리(워커 beat iap.v8_reprocess, 10분)가 `reprocess_stale_minutes` 넘게 끝까지 돈 적이 없음(reprocess.stale —
       한 번도 안 돌았어도 stale). V8 이 설정된 배포(웹훅 비밀·verse)에서만 경보
@@ -888,6 +1019,9 @@ def v8_health(stale_minutes: int = 15, limit: int = 50, reprocess_stale_minutes:
     - deliveredElsewhere: 마지막 정기 재처리에서, V8 이 알림 전달에 성공(2xx)했다는데 이 IAP 엔 그 알림·주문·영수증이 없어
       자동 지급·환불을 건너뛴 판매. 정상 구성(verse 하나에 IAP 하나)에선 나올 수 없다 — 같은 verse 를 받는 다른 IAP 배포나
       DB 되돌림을 확인한다. 판매가 스캔 범위(orphan_hours)에 있는 동안 남는다
+    - nonIapSales: IAP 상품(Product.google_sku)이 아닌 V8 판매 — 지급도 환불도 하지 않았다. 같은 verse 상점에 IAP 동기화 밖
+      항목이 올라가 팔린 것이다(사람이 V8 상점에서 직접 만든 항목 등). 웹훅으로 온 것(최근 `non_iap_hours`)과 마지막 정기
+      재처리의 알림 미도착 스캔이 본 것. 판매를 확인해 V8 상점에서 그 항목을 끄고 구매자 처리를 정한다
     """
     cutoff = _stale(stale_minutes)
 
@@ -924,11 +1058,21 @@ def v8_health(stale_minutes: int = 15, limit: int = 50, reprocess_stale_minutes:
     }
     # 마지막 정기 재처리가 본, 다른 곳으로 알림이 전달됐는데 이 IAP 엔 기록이 없는 판매(_delivered_elsewhere) — 자동 지급·환불 안 함
     elsewhere = list(((hb.payload or {}).get("deliveredElsewhere") or []) if hb is not None else [])[:limit]
+    non_iap = [{"eventId": e.event_id, "saleId": e.sale_id or (e.payload or {}).get("purchaseId"),
+                "productId": (e.payload or {}).get("productId"), "account": (e.payload or {}).get("account")}
+               for e in sess.scalars(select(V8Event).where(V8Event.result == NOT_IAP_SKU,
+                                                           V8Event.created_at >= _now() - timedelta(hours=non_iap_hours))
+                                     .order_by(V8Event.created_at).limit(limit)).all()]
+    seen = {str(x["saleId"]) for x in non_iap if x["saleId"]}
+    non_iap += [x for x in (((hb.payload or {}).get("nonIapSales") or []) if hb is not None else [])
+                if str(x.get("saleId")) not in seen]
+    non_iap = non_iap[:limit]
     return {
-        "ok": not (stuck or refund_failed or needs_review or ev_fail or ev_review or ev or elsewhere or reprocess["stale"]),
+        "ok": not (stuck or refund_failed or needs_review or ev_fail or ev_review or ev or elsewhere or non_iap
+                   or reprocess["stale"]),
         "stuckOrders": stuck, "refundFailed": refund_failed, "refundFailedEvents": ev_fail,
         "needsReview": needs_review, "needsReviewEvents": ev_review, "unprocessedEvents": ev,
-        "deliveredElsewhere": elsewhere, "reprocess": reprocess,
+        "deliveredElsewhere": elsewhere, "nonIapSales": non_iap, "reprocess": reprocess,
     }
 
 
@@ -943,13 +1087,14 @@ def _v8_configured() -> bool:
     return bool(config.v8_webhook_secret and config.v8_verses)
 
 
-def _record_heartbeat(sess, summary: dict, delivered_elsewhere: Optional[list] = None) -> None:
+def _record_heartbeat(sess, summary: dict, delivered_elsewhere: Optional[list] = None,
+                      non_iap_sales: Optional[list] = None) -> None:
     sess.rollback()
     hb = sess.scalar(select(V8Event).where(V8Event.event_id == HEARTBEAT_EVENT_ID))
     if hb is None:
         hb = V8Event(event_id=HEARTBEAT_EVENT_ID, verse_id="*", payload={}, result=HEARTBEAT_RESULT)
         sess.add(hb)
-    hb.payload = {"summary": summary, "deliveredElsewhere": delivered_elsewhere or []}
+    hb.payload = {"summary": summary, "deliveredElsewhere": delivered_elsewhere or [], "nonIapSales": non_iap_sales or []}
     hb.processed_at = _now()
     try:
         sess.commit()
@@ -1070,12 +1215,14 @@ def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: in
     알림 미도착 스캔은 판매 하나 단위(`scan_sale`), 그 verse 판매들의 사용 여부 조회 실패는 `scan_sales`(정기 실행 성공으로 안 침).
     `scheduled=true`(워커 정기 작업): V8 이 설정돼 있으면(웹훅 비밀·verse) 결제 스위치(API_V8_PAYMENT_ENABLED — 새 주문만 막는다)와
     무관하게 돈다(차단 중에도 환불 재시도·알림 미도착 처리·보류 환불이 쌓이지 않게). 끝까지 돌면 마지막 성공 시각을 남긴다(health
-    `reprocess`). 이전 정기 실행이 아직 돌고
-    있으면(전용 커넥션 advisory lock) 건너뛴다 — 워커는 짧게 기다리고 끊어도 여기서 끝까지 돈다. 결과 요약은 `[V8_REPROCESS]` 로그."""
+    `reprocess`). 다른 재처리(정기·수동)가 아직 돌고
+    있으면(전용 커넥션 advisory lock) 건너뛴다(`skipped=already_running`) — 수동 실행(`dry_run=false`)도 같은 잠금을 잡는다
+    (정기 실행과 겹쳐 같은 항목을 두 번 처리하지 않게). 수동 드라이런은 쓰지 않으니 잠금 없이 돈다.
+    워커는 짧게 기다리고 끊어도 여기서 끝까지 돈다. 결과 요약은 `[V8_REPROCESS]` 로그."""
     if scheduled and not _v8_configured():
         logger.info("[V8_REPROCESS] skipped: V8 not configured (webhook secret / verses)")
         return {"dryRun": dry_run, "skipped": "not_configured", "actions": [], "summary": {}}
-    if not scheduled:
+    if dry_run and not scheduled:
         return _reprocess(sess, dry_run, stale_minutes, orphan_hours, scheduled)
     from sqlalchemy.engine import Engine
 
@@ -1086,11 +1233,11 @@ def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: in
         if conn is not bind:
             conn.commit()
         if not got:
-            logger.info("[V8_REPROCESS] skipped: previous scheduled run still running")
+            logger.info(f"[V8_REPROCESS] skipped: another reprocess run still running (scheduled={scheduled})")
             return {"dryRun": dry_run, "skipped": "already_running", "actions": [], "summary": {}}
         try:
             out = _reprocess(sess, dry_run, stale_minutes, orphan_hours, scheduled)
-            if not dry_run:
+            if scheduled and not dry_run:
                 if any(k.startswith(("list_sales_failed", "scan_sales")) for k in out["summary"]):
                     # V8 판매 조회(또는 그 판매들의 사용 여부 조회)가 실패한 실행은 성공으로 치지 않는다 — 알림 미도착 스캔을
                     # 못 했으므로(토큰 만료·V8 장애) heartbeat 를 갱신하지 않아 reprocess_stale_minutes 뒤 health 가 ok=false.
@@ -1098,7 +1245,9 @@ def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: in
                 else:
                     elsewhere = [{k: a.get(k) for k in ("verse", "saleId", "productId", "account", "deliveryEventId")}
                                  for a in out["actions"] if a["action"] == DELIVERED_ELSEWHERE]
-                    _record_heartbeat(sess, out["summary"], elsewhere)
+                    non_iap = [{k: a.get(k) for k in ("verse", "saleId", "productId", "account")}
+                               for a in out["actions"] if a["action"] == NOT_IAP_SKU]
+                    _record_heartbeat(sess, out["summary"], elsewhere, non_iap)
             return out
         finally:
             conn.execute(text("SELECT pg_advisory_unlock(hashtext(:k))"), {"k": REPROCESS_LOCK_KEY})
@@ -1269,6 +1418,12 @@ def _scan_orphan_sale(sess, verse: str, x: dict, sales: list, used: set, since: 
     if age < timedelta(seconds=ORPHAN_DELIVER_GRACE_SECONDS):
         return
     account, sku = sale_wallet(x), sale_product(x)
+    if not _is_iap_sku(sess, sku):
+        # IAP 상품이 아닌 판매 — 지급할 주문도 없고, 이 IAP 가 환불할 판매도 아니다(같은 verse 상점의 다른 항목). 보고만
+        sess.commit()
+        logger.error(f"[V8_ORPHAN] not an IAP product, not touching :: verse={verse} sale={sid} sku={sku}")
+        actions.append({"action": NOT_IAP_SKU, "verse": verse, "saleId": sid, "productId": sku, "account": account})
+        return
     elsewhere = _delivered_elsewhere(sess, x)
     if elsewhere is not None:
         # 알림은 성공적으로 전달됐는데(2xx) 이 IAP 엔 기록이 없다 — 정상 구성(verse 하나에 IAP 하나)에선 나올 수 없다.

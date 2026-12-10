@@ -42,10 +42,13 @@ for i in $(seq 1 60); do curl -sf $API/ping >/dev/null 2>&1 && break; sleep 0.5;
 curl -sf $API/ping >/dev/null || { echo "API 기동 실패"; tail -20 $WORK/api.log; exit 1; }
 
 ACCOUNT=$($PY -c "from eth_account import Account;print(Account.create().address)")
-AGENT=0x$(openssl rand -hex 20); AVATAR=0x$(openssl rand -hex 20)
+# 9c agent 는 이 실행에서 만든 시험 키 — intent 는 아바타가 agent 의 유도 주소여야 하고, 무료·마일리지는 요청자 증명을 늘 요구한다
+AGENT_KEY=$WORK/agent.key
+AGENT=$($PY scripts/v8/requester_token.py --key "$AGENT_KEY" --address); AVATAR=$($PY scripts/v8/requester_token.py --key "$AGENT_KEY" --avatar 0)
+REQ_AUTH=$($PY scripts/v8/requester_token.py --key "$AGENT_KEY")
 TOKEN=$($PY scripts/v8/test_token.py --key "$KEY" --verse $VERSE --account $ACCOUNT)
 jget() { $PY -c "import json,sys;d=json.load(sys.stdin);print(eval('d'+sys.argv[1]))" "$1"; }
-intent() { curl -s -X POST $API/api/v8/intent -H "content-type: application/json" -H "x-v8-auth: $TOKEN" \
+intent() { curl -s -X POST $API/api/v8/intent -H "content-type: application/json" -H "x-v8-auth: $TOKEN" -H "authorization: $REQ_AUTH" \
   -d "{\"productId\": $1, \"agentAddress\": \"$AGENT\", \"avatarAddress\": \"$AVATAR\", \"planetId\": \"$PLANET\"}"; }
 order() { curl -s $API/api/v8/orders/$1 -H "x-v8-auth: $TOKEN"; }
 sim() { $PY scripts/v8/webhook_simulator.py --endpoint $API/api/v8/webhook --verse $VERSE --account $ACCOUNT --base 0.5 "$@"; }
@@ -80,7 +83,14 @@ echo "$OUT" | grep -q "→ 503" && echo "$OUT" | grep -Eq '"result": ?"delivered
 echo "6) 계정 한도 1 상품 재구매 → 주문 단계에서 거절(결제 전)"
 R=$(intent $P02); echo "$R" | grep -q '"LIMIT"' && ok "LIMIT 400" || ng "$R"
 
-echo "7) 무료 상품 → 주문에서 바로 지급(포탈 경유 없음)"
+echo "7) 무료 상품 → 주문에서 바로 지급(포탈 경유 없음). 요청자 증명 없거나 남의 agent 키면 거절"
+R=$(curl -s -X POST $API/api/v8/intent -H "content-type: application/json" -H "x-v8-auth: $TOKEN" \
+  -d "{\"productId\": $PFREE, \"agentAddress\": \"$AGENT\", \"avatarAddress\": \"$AVATAR\", \"planetId\": \"$PLANET\"}")
+echo "$R" | grep -q '"REQUESTER_UNAUTHORIZED"' && ok "증명 없음 401" || ng "$R"
+R=$(curl -s -X POST $API/api/v8/intent -H "content-type: application/json" -H "x-v8-auth: $TOKEN" \
+  -H "authorization: $($PY scripts/v8/requester_token.py --key "$WORK/other_agent.key")" \
+  -d "{\"productId\": $PFREE, \"agentAddress\": \"$AGENT\", \"avatarAddress\": \"$AVATAR\", \"planetId\": \"$PLANET\"}")
+echo "$R" | grep -q '"REQUESTER_FORBIDDEN"' && ok "남의 agent 키 403" || ng "$R"
 R=$(intent $PFREE); [ "$(echo "$R" | jget "['status']")" = DELIVERED ] && ok "무료 DELIVERED" || ng "$R"
 [ "$(grants)" = 3 ] && ok "지급 요청 누계 3건" || ng "지급 요청 수 $(grants)"
 
@@ -99,8 +109,11 @@ G0=$(grants); RF0=$(curl -s $FAKE/__fake/state | jget "['refunds'].__len__()")
 R=$(intent $P01); OID5=$(echo "$R" | jget "['orderId']")   # 11 에서 쓸 이 계정의 대기 주문
 OTHER=$($PY -c "from eth_account import Account;print(Account.create().address)")
 TOKEN2=$($PY scripts/v8/test_token.py --key "$KEY" --verse $VERSE --account $OTHER)
+AGENT2_KEY=$WORK/agent2.key
+AGENT2=$($PY scripts/v8/requester_token.py --key "$AGENT2_KEY" --address); AVATAR2=$($PY scripts/v8/requester_token.py --key "$AGENT2_KEY" --avatar 0)
 OIDX=$(curl -s -X POST $API/api/v8/intent -H "content-type: application/json" -H "x-v8-auth: $TOKEN2" \
-  -d "{\"productId\": $P01, \"agentAddress\": \"0x$(openssl rand -hex 20)\", \"avatarAddress\": \"0x$(openssl rand -hex 20)\", \"planetId\": \"$PLANET\"}" | jget "['orderId']")
+  -H "authorization: $($PY scripts/v8/requester_token.py --key "$AGENT2_KEY")" \
+  -d "{\"productId\": $P01, \"agentAddress\": \"$AGENT2\", \"avatarAddress\": \"$AVATAR2\", \"planetId\": \"$PLANET\"}" | jget "['orderId']")
 OUT=$(sim --product g_pkg_v8e2e02 --price 199 --fake-v8 $FAKE --client-reference $OIDX --max-retry 0)
 echo "$OUT" | grep -Eq '"result": ?"needs_review"' && echo "$OUT" | grep -q reference_mismatch && ok "needs_review(reference_mismatch)" || ng "$OUT"
 [ "$(grants)" = "$G0" ] && [ "$(curl -s $FAKE/__fake/state | jget "['refunds'].__len__()")" = "$RF0" ] && ok "지급·환불 없음" || ng "지급 $(grants) / 환불 기록"

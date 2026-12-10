@@ -776,6 +776,10 @@ class V8Delivery:
     v8_account: str
     expected_amount_vx: int
     sales: list
+    #: 이 지급을 처리하는 이벤트와 그 처리기의 선점 표(app/api/v8.py `_claim_delivery`). 둘 다 있으면 지급 부작용 직전
+    #:   (`_mark_v8_publish`)에 선점이 아직 내 것인지 행 잠금으로 다시 확인한다 — 유예가 지나 다른 처리기가 가져갔으면 멈춘다.
+    event_id: Optional[str] = None
+    claim_token: Optional[str] = None
 
 
 class V8DeliveryInProgress(Exception):
@@ -801,9 +805,35 @@ def v8_publish_attempted(receipt: Optional[Receipt]) -> bool:
     return bool(receipt is not None and (receipt.data or {}).get(V8_PUBLISH_MARK))
 
 
-def _mark_v8_publish(sess, receipt: Receipt) -> None:
+#: 웹훅 처리기의 이벤트 선점 표시(`v8_event.result`). 처리기는 `_request_product` 에 들어가기 전에 이 값을 조건부 UPDATE 로
+#:   써서 같은 이벤트를 한 처리기만 지급하게 한다(app/api/v8.py `_claim_delivery`).
+V8_CLAIM_PREFIX = "delivering:"
+#: 선점이 이보다 오래되면 처리기가 죽은 것으로 보고 다른 처리기가 가져간다. 영수증 저장부터 발행 표시까지는 몇 초다
+#:   (레벨 조회 1초·DB 몇 번). 가져간 뒤에도 앞 처리기는 발행 직전 확인에서 멈추므로 짧아도 이중 지급은 없다.
+V8_CLAIM_GRACE_SECONDS = 120
+
+
+def _check_v8_claim(sess, receipt: Receipt, v8: Optional["V8Delivery"]) -> None:
+    """발행 직전 — 이 처리기의 이벤트 선점이 아직 유효한가. 이벤트 행을 잠그고 읽어 표시 커밋까지 쥔다(다른 처리기의
+    가져가기·확인과 직렬화). 아니면 아무것도 남기지 않고 V8DeliveryInProgress(웹훅 503)."""
+    if v8 is None or not v8.event_id or not v8.claim_token:
+        return
+    held = sess.execute(
+        text("SELECT result FROM v8_event WHERE event_id = :e FOR UPDATE"), {"e": v8.event_id}
+    ).scalar()
+    if held != f"{V8_CLAIM_PREFIX}{v8.claim_token}":
+        sess.rollback()
+        logger.warning(
+            f"[V8_CLAIM_LOST] receipt {receipt.uuid} event={v8.event_id} :: claim now {held!r}, not publishing"
+        )
+        raise V8DeliveryInProgress(f"event {v8.event_id} is being delivered by another handler")
+
+
+def _mark_v8_publish(sess, receipt: Receipt, v8: Optional["V8Delivery"] = None) -> None:
     """지급 부작용(지급 메시지 발행·시즌패스 지급) 직전 표시를 커밋한다. 상태는 지급 전(VALIDATION_REQUEST)으로 남긴다 —
-    이 뒤에 실패하면 재시도는 '발행됐는지 모름'으로 보고 다시 발행하지 않는다(같은 영수증 uuid 이중 발행 방지)."""
+    이 뒤에 실패하면 재시도는 '발행됐는지 모름'으로 보고 다시 발행하지 않는다(같은 영수증 uuid 이중 발행 방지).
+    `v8` 에 이벤트 선점이 있으면 같은 트랜잭션에서 그 선점이 아직 내 것인지 먼저 확인한다(`_check_v8_claim`)."""
+    _check_v8_claim(sess, receipt, v8)
     keep = receipt.status
     receipt.status = ReceiptStatus.VALIDATION_REQUEST
     data = {**(receipt.data or {}), V8_PUBLISH_MARK: int(datetime.now(timezone.utc).timestamp())}
@@ -1572,7 +1602,7 @@ def _request_product(
         ])
         season_pass_type = "".join([x for x in body if x.isalpha()])
         if is_v8:
-            _mark_v8_publish(sess, receipt)
+            _mark_v8_publish(sess, receipt, v8)
         try:
             resp = requests.post(
                 f"{season_pass_host}/api/user/upgrade",
@@ -1664,7 +1694,7 @@ def _request_product(
 
         send_product_message = SendProductMessage(uuid=str(receipt.uuid))
         if is_v8:
-            _mark_v8_publish(sess, receipt)
+            _mark_v8_publish(sess, receipt, v8)
         try:
             task_id = send_to_worker("iap.send_product", send_product_message.model_dump())
         except Exception:
