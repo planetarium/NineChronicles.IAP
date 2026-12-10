@@ -97,6 +97,7 @@ class FakeSession:
         self.added = []
         self.commits = 0
         self.scalar_calls = 0
+        self.rollbacks = 0
 
     def scalar(self, *_a, **_kw):
         self.scalar_calls += 1
@@ -112,7 +113,7 @@ class FakeSession:
         self.commits += 1
 
     def rollback(self):
-        pass
+        self.rollbacks += 1
 
     def refresh(self, *_a, **_kw):
         pass
@@ -1061,48 +1062,137 @@ def test_required_level_success_updates_cache(purchase_api, node):
 # ---------------------------------------------------------------- 아바타 주소 유도 관계
 
 
-@pytest.mark.parametrize("endpoint", ["free", "mileage"])
-@pytest.mark.parametrize(
-    "agent, avatar",
-    [
-        pytest.param(OTHER_AGENT, "0x" + "2" * 40, id="fake-pair"),
-        pytest.param(AGENT, BANNED_AVATAR, id="avatar-of-other-agent"),
-    ],
-)
-def test_not_derived_avatar_rejected_before_node(
-    purchase_api, mileage_setup, node, worker, endpoint, agent, avatar
-):
-    """agent 에서 유도되지 않은 아바타 주소는 노드 조회 없이 가짜 요청으로 닫는다."""
+# 옛 `create_avatar`(CreateAvatar0, 메인넷 초기)는 클라이언트가 만든 무작위 주소를 받았다 —
+#   유도 관계가 없는 정상 아바타가 있다. 유도 관계만으로 거절하지 않고 노드 답과 함께 판정한다.
+LEGACY_AVATAR = "0x" + "2" * 40  # AGENT 에서 유도되지 않은 주소
+
+
+def _setup(endpoint, mileage_setup):
     product = (
         mileage_setup[0] if endpoint == "mileage" else make_product(ProductType.FREE)
     )
-    sess = FakeSession(product)
     call = call_mileage if endpoint == "mileage" else call_free
+    return FakeSession(product), call
+
+
+@pytest.mark.parametrize("endpoint", ["free", "mileage"])
+def test_not_derived_and_missing_avatar_is_fake(
+    purchase_api, mileage_setup, node, worker, endpoint
+):
+    """유도 관계도 없고 체인에도 없는 아바타는 가짜 요청 — 영수증 없이 `[AVATAR_NOT_DERIVED]`."""
+    node.reply = avatar_response(None)
+    sess, call = _setup(endpoint, mileage_setup)
 
     with structlog.testing.capture_logs() as logs, pytest.raises(
-        ValueError, match="not derived"
+        ValueError, match="Avatar not found"
     ):
-        call(purchase_api, sess, free_schema(agent, avatar))
+        call(purchase_api, sess, free_schema(OTHER_AGENT, LEGACY_AVATAR))
 
     assert_no_receipt(sess)
     lines = fake_request_logs(logs, "AVATAR_NOT_DERIVED")
     assert len(lines) == 1
     assert f"endpoint=/purchase/{endpoint}" in lines[0]
-    assert node.calls == []
+    assert len(node.calls) == 1
     assert worker == []
     assert mileage_setup[1].mileage == 500
 
 
-def test_derived_but_missing_avatar_still_checks_node(purchase_api, node, worker):
-    """유도 관계가 맞아도 아바타가 아직 없을 수 있다 — 노드 소유 확인은 그대로 한다."""
+@pytest.mark.parametrize("endpoint", ["free", "mileage"])
+def test_not_derived_but_owned_avatar_is_legacy_and_granted(
+    purchase_api, mileage_setup, node, worker, endpoint
+):
+    """유도 관계가 없어도 노드상 본인 소유면 옛 아바타로 보고 정상 지급한다(관찰용 `[LEGACY_AVATAR]`)."""
+    node.reply = avatar_response(AGENT)
+    sess, call = _setup(endpoint, mileage_setup)
+
+    with structlog.testing.capture_logs() as logs:
+        receipt = call(purchase_api, sess, free_schema(AGENT, LEGACY_AVATAR))
+
+    assert receipt.status == ReceiptStatus.VALID
+    assert len(worker) == 1
+    legacy = [x for x in logs if x["event"].startswith("[LEGACY_AVATAR] ")]
+    assert len(legacy) == 1 and legacy[0]["log_level"] == "info"
+    assert f"avatar={LEGACY_AVATAR}" in legacy[0]["event"]
+    if endpoint == "mileage":
+        assert mileage_setup[1].mileage == 340
+
+
+def test_derived_owned_avatar_has_no_legacy_log(purchase_api, node, worker):
+    sess = FakeSession(make_product(ProductType.FREE))
+
+    with structlog.testing.capture_logs() as logs:
+        call_free(purchase_api, sess, free_schema())
+
+    assert not any(x["event"].startswith("[LEGACY_AVATAR]") for x in logs)
+
+
+@pytest.mark.parametrize("avatar", [LEGACY_AVATAR, AVATAR], ids=["not-derived", "derived"])
+def test_other_agents_avatar_is_fake_either_way(purchase_api, node, worker, avatar):
+    node.reply = avatar_response(OTHER_AGENT)
+    sess = FakeSession(make_product(ProductType.FREE))
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(ValueError, match="not owned"):
+        call_free(purchase_api, sess, free_schema(AGENT, avatar))
+
+    assert_no_receipt(sess)
+    assert len(fake_request_logs(logs, "FREE_AVATAR_REJECTED")) == 1
+
+
+def test_derived_but_missing_avatar_keeps_receipt(purchase_api, node, worker):
+    """유도 관계가 맞는데 체인에 없으면 막 만든 아바타·뒤처진 노드일 수 있다 — INVALID 영수증을 남긴다."""
     node.reply = avatar_response(None)
     sess = FakeSession(make_product(ProductType.FREE))
 
-    with pytest.raises(ValueError, match="Avatar not found"):
+    with structlog.testing.capture_logs() as logs, pytest.raises(
+        ValueError, match="Avatar not found"
+    ):
         call_free(purchase_api, sess, free_schema(AGENT, DERIVED_SLOT_2))
 
     assert [r.status for r in sess.receipts()] == [ReceiptStatus.INVALID]
+    assert fake_request_logs(logs, "AVATAR_NOT_DERIVED") == []
     assert len(node.calls) == 1
+
+
+def test_db_transaction_released_before_node_call(purchase_api, node, worker):
+    """노드를 부르는 동안 DB 연결을 쥐지 않는다 — 소유 질의 전에 rollback 으로 읽기 트랜잭션을 끝낸다."""
+    sess = FakeSession(make_product(ProductType.FREE))
+    seen = []
+
+    def reply(body):
+        seen.append(sess.rollbacks)
+        return avatar_response(AGENT)
+
+    node.reply = reply
+
+    call_free(purchase_api, sess, free_schema())
+
+    assert seen and seen[0] >= 1
+
+
+@pytest.mark.parametrize("endpoint", ["free", "mileage"])
+@pytest.mark.parametrize(
+    "agent, avatar, stage, tag",
+    [
+        pytest.param("0xx'y", AVATAR, "internal", "MALFORMED_ADDRESS", id="malformed"),
+        pytest.param(BANNED_AGENT, LEGACY_AVATAR, "internal", "BANNED_ADDRESS", id="banned-not-derived"),
+        pytest.param(AGENT, AVATAR, "mainnet", "TEST_STORE_REJECTED", id="test-store"),
+    ],
+)
+def test_pre_db_screen_skips_product_lookup(
+    purchase_api, monkeypatch, banned, mileage_setup, node, worker, endpoint, agent, avatar, stage, tag
+):
+    """DB·노드가 필요 없는 거절은 상품 조회 전에 끝난다. 차단된 agent 는 유도 관계와 무관하게
+    BANNED_ADDRESS 로 집계된다."""
+    monkeypatch.setattr(purchase_api.config, "stage", stage)
+    sess, call = _setup(endpoint, mileage_setup)
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(ValueError):
+        call(purchase_api, sess, free_schema(agent, avatar))
+
+    assert sess.scalar_calls == 0
+    assert_no_receipt(sess)
+    assert len(fake_request_logs(logs, tag)) == 1
+    assert node.calls == []
 
 
 def test_request_not_derived_avatar_only_warns(purchase_api, monkeypatch, worker):
@@ -1116,15 +1206,17 @@ def test_request_not_derived_avatar_only_warns(purchase_api, monkeypatch, worker
     monkeypatch.setattr(purchase_api.config, "stage", "internal")
     sess = FakeSession(None, make_product(ProductType.IAP))
 
-    with structlog.testing.capture_logs() as logs, pytest.raises(Exception):
+    with structlog.testing.capture_logs() as logs, pytest.raises(
+        RuntimeError, match="^reached-grant$"
+    ):
         purchase_api.request_product(
             request_schema(OTHER_AGENT, AVATAR),
             x_iap_packagename=PackageName.NINE_CHRONICLES_M,
             sess=sess,
         )
 
+    assert reached == [1]  # 막지 않고 지급 단계(레벨 검사)까지 갔다
     assert any(x["event"].startswith("[REQUEST_AVATAR_NOT_DERIVED] ") for x in logs)
-    assert all(r.status != ReceiptStatus.INVALID or "derived" not in (r.msg or "") for r in sess.receipts())
 
 
 def test_request_derived_avatar_no_warning(purchase_api, monkeypatch, worker):
@@ -1190,20 +1282,29 @@ def test_request_client_ip_without_request(purchase_api):
     assert purchase_api.request_client_ip(_FakeRequest({}, client=None)) is None
 
 
-def test_padded_xff_keeps_real_ip_in_log_line(purchase_api, node):
+@pytest.mark.parametrize(
+    "xff",
+    [
+        pytest.param("1.1.1.1," * 50 + "203.0.113.7", id="many-hops"),
+        # 긴 칸 셋이면 사슬이 로그 값 길이 제한(128)을 넘는다 — 오른쪽 끝이 남아야 한다.
+        pytest.param("f" * 45 + "," + "e" * 45 + ",203.0.113.7", id="long-hops"),
+    ],
+)
+def test_padded_xff_keeps_real_ip_in_log_line(purchase_api, node, xff):
     """왼쪽을 길게 채운 X-Forwarded-For 가 로그의 실제(오른쪽) 주소를 밀어내지 못한다."""
+    node.reply = avatar_response(OTHER_AGENT)
     sess = FakeSession(make_product(ProductType.FREE))
-    request = _FakeRequest({"X-Forwarded-For": "1.1.1.1," * 50 + "203.0.113.7"})
+    request = _FakeRequest({"X-Forwarded-For": xff})
 
     with structlog.testing.capture_logs() as logs, pytest.raises(ValueError):
         purchase_api.free_product(
-            free_schema(OTHER_AGENT, AVATAR),
+            free_schema(),
             x_iap_packagename=PackageName.NINE_CHRONICLES_M,
             sess=sess,
             request=request,
         )
 
-    (line,) = fake_request_logs(logs, "AVATAR_NOT_DERIVED")
+    (line,) = fake_request_logs(logs, "FREE_AVATAR_REJECTED")
     assert line.endswith(",203.0.113.7")
 
 
@@ -1245,16 +1346,78 @@ def test_free_missing_product_keeps_receipt(purchase_api, node, worker):
 def test_fake_request_leaves_session_clean(purchase_api, db_session, node, worker, endpoint):
     """FakeSession 은 add/commit 호출만 센다. 실제 Session 에서도 가짜 거절 뒤 세션에 들어간 것
     (autoflush·cascade 포함)과 저장된 영수증이 없는지 본다."""
-    from sqlalchemy import func, select
+    from sqlalchemy import event, func, select
 
+    product = (
+        make_product(ProductType.MILEAGE, mileage_price=160)
+        if endpoint == "mileage_product"
+        else make_product(ProductType.FREE)
+    )
+    product.id = None
+    product.google_sku = product.apple_sku = product.apple_sku_k = "g_test_sku_session"
+    db_session.add(product)
+    db_session.commit()
     before = db_session.scalar(select(func.count(Receipt.id)))
-    with pytest.raises(ValueError, match="not derived"):
-        getattr(purchase_api, endpoint)(
-            free_schema(OTHER_AGENT, AVATAR),
-            x_iap_packagename=PackageName.NINE_CHRONICLES_M,
-            sess=db_session,
-        )
+    statements = []
+    conn = db_session.connection()
+    listener = lambda *a, **_kw: statements.append(a[2])  # noqa: E731 — (conn, cursor, statement, …)
+    event.listen(conn, "before_cursor_execute", listener)
+    node.reply = avatar_response(None)
+    try:
+        with pytest.raises(ValueError, match="Avatar not found"):
+            getattr(purchase_api, endpoint)(
+                FreeReceiptSchema(
+                    sku="g_test_sku_session",
+                    agentAddress=OTHER_AGENT,
+                    avatarAddress="0x" + "2" * 40,  # 유도 관계 없음 + 체인에 없음
+                    store=Store.TEST,
+                    planetId=PLANET.value.decode(),
+                ),
+                x_iap_packagename=PackageName.NINE_CHRONICLES_M,
+                sess=db_session,
+            )
+    finally:
+        event.remove(conn, "before_cursor_execute", listener)
 
     assert not db_session.new and not db_session.dirty
     assert db_session.scalar(select(func.count(Receipt.id))) == before
-    assert node.calls == []
+    # 상품 SELECT 와 노드 호출 전 rollback(시험 설비에선 savepoint 되돌리기) 말고 쓰기는 없다.
+    assert not any(x.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for x in statements)
+    assert len(node.calls) == 1
+
+
+@pytest.mark.parametrize("endpoint", ["free_product", "mileage_product"])
+def test_grant_after_rollback_reloads_product(
+    purchase_api, monkeypatch, db_session, node, worker, endpoint
+):
+    """노드 호출 전 rollback 으로 상품 인스턴스가 만료돼도, 뒤 단계가 다시 읽어 정상 지급한다(실제 Session)."""
+    from shared.models.mileage import Mileage as MileageModel
+
+    product = (
+        make_product(ProductType.MILEAGE, mileage_price=160, mileage=0)
+        if endpoint == "mileage_product"
+        else make_product(ProductType.FREE)
+    )
+    product.id = None
+    product.google_sku = product.apple_sku = product.apple_sku_k = "g_test_sku_reload"
+    db_session.add(product)
+    if endpoint == "mileage_product":
+        db_session.add(MileageModel(agent_addr=AGENT, mileage=500))
+    db_session.commit()
+    node.reply = avatar_response(AGENT)
+
+    receipt = getattr(purchase_api, endpoint)(
+        FreeReceiptSchema(
+            sku="g_test_sku_reload",
+            agentAddress=AGENT,
+            avatarAddress=AVATAR,
+            store=Store.TEST,
+            planetId=PLANET.value.decode(),
+        ),
+        x_iap_packagename=PackageName.NINE_CHRONICLES_M,
+        sess=db_session,
+    )
+
+    assert receipt.status == ReceiptStatus.VALID
+    assert receipt.product_id == product.id
+    assert len(worker) == 1
