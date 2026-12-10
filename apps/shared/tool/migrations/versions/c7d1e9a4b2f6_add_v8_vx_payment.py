@@ -20,6 +20,16 @@ Create Date: 2026-11-27 18:00:00.000000
    (`store::text` 비교는 IMMUTABLE 이 아니라 부분 색인 술어에 못 쓴다).
    재실행 안전: 테이블은 없을 때만 만든다(색인 단계가 실패해도 앞 단계는 autocommit 으로 남기 때문).
 
+## 잠금
+- `v8_order` 의 외래 키(`product.id`·`receipt.id`)는 테이블을 만들 때 참조 테이블에 SHARE ROW EXCLUSIVE 를 잡는다 —
+  `receipt` 쓰기(결제·지급)를 막는 잠금이라, 긴 트랜잭션 뒤에 줄을 서면 그동안 결제가 멈춘다. 그래서 테이블 생성 구간에
+  `SET LOCAL lock_timeout = '5s'` 를 건다(못 잡으면 실패 — 테이블 생성은 같은 트랜잭션이라 되돌려지고, 다시 돌리면 된다).
+  `receipt_id` 외래 키는 남긴다: 주문 → 영수증 연결은 상태 조회·health·재처리가 따라가는 값이고, 영수증 행은 지우지 않으며,
+  잠금은 테이블 생성 순간뿐이다(빠른 실패로 결제 경로를 세우지 않는다).
+- 유일 색인은 CONCURRENTLY 로 만든다. CONCURRENTLY 빌드가 실패하면 INVALID 색인이 남고, 다시 돌리면 `IF NOT EXISTS` 가 그걸
+  "있음"으로 보고 넘어간다(c8f4a2e61b09 주의와 같은 함정) — 그러면 DB 가 같은 판매의 두 영수증을 막지 못한다. 그래서
+  INVALID 로 남은 색인은 지우고 다시 만들고, 만든 뒤 `pg_index.indisvalid` 를 확인해 유효하지 않으면 실패한다.
+
 ## 주의
 원스토어 마이그레이션과 같이 `autocommit_block()` 은 그때까지 적용된 앞 리비전까지 커밋한다 → 적용 전
 `alembic current` 확인. 라벨은 롤백되지 않는다(PG 는 enum 라벨을 못 지움, 남아도 무해).
@@ -34,8 +44,9 @@ branch_labels = None
 depends_on = None
 
 NEW_LABELS = ("V8", "V8_TEST")
-RECEIPT_INDEX = """
-CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS uq_receipt_v8_order
+RECEIPT_INDEX_NAME = "uq_receipt_v8_order"
+RECEIPT_INDEX = f"""
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {RECEIPT_INDEX_NAME}
     ON receipt (order_id)
  WHERE store IN ('V8', 'V8_TEST')
 """
@@ -47,13 +58,36 @@ def upgrade() -> None:
             op.execute(f"ALTER TYPE store ADD VALUE IF NOT EXISTS '{label}'")
 
     existing = set(sa.inspect(op.get_bind()).get_table_names())
+    # 외래 키가 receipt·product 에 SHARE ROW EXCLUSIVE 를 잡는다 — 줄 서서 결제를 세우지 말고 빨리 실패(도커스트링 "잠금").
+    #   SET LOCAL 은 이 트랜잭션(아래 autocommit_block 이 커밋)까지만이지만, 같은 런의 다른 DDL 로 새지 않게 원복도 한다.
+    op.execute("SET LOCAL lock_timeout = '5s'")
     if "v8_order" not in existing:
         _create_v8_order()
     if "v8_event" not in existing:
         _create_v8_event()
+    op.execute("SET LOCAL lock_timeout = DEFAULT")
 
     with op.get_context().autocommit_block():
-        op.execute(RECEIPT_INDEX)
+        _create_receipt_index()
+
+
+def _receipt_index_valid():
+    """uq_receipt_v8_order 의 pg_index.indisvalid — 색인이 없으면 None."""
+    return op.get_bind().execute(
+        sa.text("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:n)"), {"n": RECEIPT_INDEX_NAME}
+    ).scalar()
+
+
+def _create_receipt_index() -> None:
+    """CONCURRENTLY 유일 색인 — 앞선 빌드가 INVALID 로 남겼으면 지우고 다시 만들고, 끝에 유효한지 확인한다."""
+    if _receipt_index_valid() is False:
+        op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {RECEIPT_INDEX_NAME}")
+    op.execute(RECEIPT_INDEX)
+    if _receipt_index_valid() is not True:
+        raise RuntimeError(
+            f"{RECEIPT_INDEX_NAME} is missing or INVALID after CREATE INDEX CONCURRENTLY — "
+            "check duplicate V8 receipts (receipt.order_id where store in V8/V8_TEST) and rerun"
+        )
 
 
 def _create_v8_order() -> None:
