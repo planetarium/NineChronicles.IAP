@@ -23,6 +23,7 @@ from shared.models.mileage import Mileage
 from shared.models.product import Category, Price, Product
 from shared.models.receipt import Receipt
 from shared.models.v8 import V8Event, V8Order
+from shared.utils.address import derive_avatar_address
 from shared.utils.v8 import (
     V8AuthError,
     find_candidate_sales,
@@ -37,7 +38,8 @@ VERSE = "test-9c-verse"
 PLANET = "0x100000000000"  # ODIN_INTERNAL
 SECRET = "test-webhook-secret"
 AGENT = "0x1111111111111111111111111111111111111111"
-AVATAR = "0x2222222222222222222222222222222222222222"
+# avatar 는 agent 에서 유도된 주소여야 한다(무료 상품 경로가 유도 불일치를 거절 — IAP#512).
+AVATAR = derive_avatar_address(AGENT, 0)
 SIGNER = Account.create()
 PLAYER = Account.create()  # V8 계정(토큰 account) — 9c 에이전트와 다를 수 있다
 
@@ -156,7 +158,9 @@ def client(db_session, v8_config, fake_sales):
                            processed_at=datetime.now(timezone.utc)))
     db_session.commit()
     try:
-        with patch("app.api.purchase.send_to_worker", return_value="task-1") as send:
+        # 무료·마일리지 상품은 지급 전에 노드로 아바타 소유를 확인한다(IAP#511) — 시험은 본인 소유로 답한다.
+        with patch("app.api.purchase.send_to_worker", return_value="task-1") as send, \
+                patch("app.api.purchase.verify_avatar_owner_of", return_value=None):
             c = TestClient(app)
             c.send_mock = send
             yield c

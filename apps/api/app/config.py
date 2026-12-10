@@ -126,6 +126,46 @@ class Settings(BaseSettings):
 
         return Store.V8 if self.stage in PROD_STAGES else Store.V8_TEST
 
+    # 요청자 증명 강제 여부(app/requester_auth.py). **기본은 꺼짐** — 꺼져 있으면 토큰을 검증해
+    #   로그만 남기고 거절하지 않는다(클라이언트가 토큰을 붙이기 전까지 기존 동작 그대로).
+    #   켜면 증명이 없으면 401, agent 가 아닌 키로 서명했으면 403.
+    #   - purchase: POST /purchase/free·/purchase/mileage·/redeem-codes/redeem
+    #   - purchase_signal: GET /purchase/log 의 결제 신호 기록(응답은 늘 200, 증명 없으면 기록만 안 한다).
+    #     이 신호는 /request 가 안 온 결제를 배치가 메우는 근거라, 구버전 클라이언트가 남아 있는 동안
+    #     켜면 그 결제는 스토어 자동환불로만 끝난다 — 그래서 따로 켠다.
+    #   - lookup: GET /mileage·/purchase/history
+    require_requester_auth_for_purchase: bool = False
+    require_requester_auth_for_purchase_signal: bool = False
+    require_requester_auth_for_lookup: bool = False
+
+    # 운영 차단 목록 — 무료·마일리지 구매(/free·/mileage)에서 agent 또는 avatar 가 여기 있으면
+    #   지급·마일리지 처리 전에 영수증 없이 거절한다(로그 `[BANNED_ADDRESS] fake_request …`).
+    #   유료 결제(/request)는 막지 않는다. 쉼표·공백 구분, 대소문자·0x 무관.
+    #   env `API_BANNED_ADDRESSES`. 비우면 아무도 막지 않는다.
+    banned_addresses: str = ""
+
+    # 아바타 주소 유도 관계 강제 — 무료·마일리지 구매(/free·/mileage)에서 avatar 가 agent 의 슬롯 0~2
+    #   유도 주소(lib9c `avatar-state-{slot}`)가 아니면 노드·상품 조회 전에 영수증 없이 거절한다
+    #   (로그 `[AVATAR_NOT_DERIVED] fake_request …`). 유도 안 맞는 정상 아바타는 사실상 없다고 본다
+    #   (운영 결정 2026-12-10). 끄면(env `API_AVATAR_DERIVATION_ENFORCE=false`) 노드 소유 확인으로
+    #   넘기고, 본인 소유면 옛 아바타로 보고 `[LEGACY_AVATAR]` 를 남기며 지급한다.
+    avatar_derivation_enforce: bool = True
+
+    @property
+    def banned_address_set(self) -> frozenset:
+        out = set()
+        for raw in self.banned_addresses.replace(";", ",").replace("\n", ",").replace(" ", ",").split(","):
+            a = raw.strip().lower()
+            if not a:
+                continue
+            if not a.startswith("0x"):
+                a = "0x" + a
+            out.add(a)
+        return frozenset(out)
+
+    # /docs·/redoc·/openapi.json 노출. None 이면 운영(PROD_STAGES)은 끄고 그 밖은 켠다.
+    expose_api_docs: Optional[bool] = None
+
     @property
     def converted_gql_url_map(self) -> dict[PlanetID, str]:
         return {PlanetID(k.encode()): v for k, v in self.gql_url_map.items()}

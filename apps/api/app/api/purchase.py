@@ -10,8 +10,8 @@ from uuid import UUID, uuid4
 
 import requests
 import structlog
-from fastapi import APIRouter, Depends, Header, Query
-from shared._graphql import GQL
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from shared._graphql import create_headless_token
 from shared.consts import PROD_STAGES
 from shared.enums import (
     PackageName,
@@ -33,6 +33,12 @@ from shared.schemas.receipt import (
     ReceiptDetailSchema,
     ReceiptSchema,
     SimpleReceiptSchema,
+)
+from shared.utils.address import (
+    format_addr,
+    is_derived_avatar,
+    is_valid_address,
+    short_addr,
 )
 from shared.utils.apple import get_jwt
 from shared.validator.apple import validate_apple
@@ -62,6 +68,7 @@ from app.fixed_pass import (
     fetch_season_for_purchase,
     find_component_product,
 )
+from app.requester_auth import check_requester
 from app.utils import (
     create_season_pass_jwt,
     get_mileage,
@@ -82,6 +89,306 @@ def raise_error(sess, receipt: Receipt, e: Exception):
     sess.commit()
     logger.error(f"[{receipt.uuid}] :: {e}")
     raise e
+
+
+def malformed_address_fields(receipt: Receipt) -> List[str]:
+    """agent/avatar 중 `0x`+16진 40자가 아닌 필드 이름."""
+    return [
+        name
+        for name, value in (
+            ("agent_addr", receipt.agent_addr),
+            ("avatar_addr", receipt.avatar_addr),
+        )
+        if not is_valid_address(value)
+    ]
+
+
+def reject_malformed_address(sess, receipt: Receipt) -> None:
+    """agent/avatar 주소가 `0x`+16진 40자가 아니면 영수증을 INVALID 로 닫고 거절한다.
+
+    지급 처리 **전에** 부른다. 2026-12-07 가짜 주소·주입 문자열(`0x2222…") { level }`,
+    `0xx'y`)로 구매 API 를 두드린 일이 있었다. 형식이 틀린 주소로는 지급 tx 가 성공할 수 없어서,
+    통과시키면 실패 tx 만 쌓인다. 유료 결제(/request)에서는 실제 결제가 걸려 있을 수 있어 영수증을
+    감사 흔적으로 남긴다(값은 그대로). 무료·마일리지(/free·/mileage)는 영수증을 만들지 않는
+    `reject_fake_request` 쪽을 쓴다.
+    """
+    bad = malformed_address_fields(receipt)
+    if bad:
+        receipt.status = ReceiptStatus.INVALID
+        receipt.msg = f"Invalid address format: {', '.join(bad)}"
+        # 로그는 raise_error 가 남기는 한 줄(영수증 uuid + msg)로 충분하다 — 값은 영수증에 있다.
+        raise_error(sess, receipt, ValueError(receipt.msg))
+
+
+def banned_address_fields(receipt: Receipt) -> List[str]:
+    """운영 차단 목록(`API_BANNED_ADDRESSES`)에 든 agent/avatar 필드 이름.
+
+    2026-12-07 마일리지 탈취 뒤에도 같은 agent 가 구매 API 를 계속 두드렸다(12/8).
+    무료(/free)·마일리지(/mileage)에서만 본다 — 유료 결제(/request)는 스토어 영수증으로 실제 결제가
+    확인된 것만 지급하므로 막지 않는다(운영 결정 2026-12-09).
+    """
+    banned = config.banned_address_set
+    if not banned:
+        return []
+    return [
+        name
+        for name, value in (
+            ("agent_addr", receipt.agent_addr),
+            ("avatar_addr", receipt.avatar_addr),
+        )
+        if value and value.lower() in banned
+    ]
+
+
+# 테스트 스토어. 운영에서는 결제가 아니다 — WEB_TEST 는 Stripe **테스트 키**로 검증하므로
+#   테스트 모드 결제(실돈 없음)만으로 VALID 가 될 수 있다(2026-12-07 점검).
+TEST_STORES = (Store.TEST, Store.APPLE_TEST, Store.GOOGLE_TEST, Store.WEB_TEST)
+
+
+def is_test_store_on_prod(store) -> bool:
+    return config.stage in PROD_STAGES and store in TEST_STORES
+
+
+def reject_test_store_on_prod(sess, receipt: Receipt) -> None:
+    """운영(PROD_STAGES)에서 `*_TEST` 스토어 영수증을 스토어 검증 **전에** INVALID 로 닫는다."""
+    if not is_test_store_on_prod(receipt.store):
+        return
+    receipt.status = ReceiptStatus.INVALID
+    receipt.msg = f"{receipt.store.name} store is not allowed on {config.stage}"
+    raise_error(sess, receipt, ValueError(receipt.msg))
+
+
+# ---------------------------------------------------------------- 가짜 요청 거절 (/free·/mileage)
+#
+# 무인증 `/free`·`/mileage` 로 형식만 맞는 가짜 주소·운영망 TEST 스토어 요청이 들어온다(2026-12).
+# 이런 요청은 결제도, 유저도 없다 — 영수증 행을 만들면 거절될 때마다 DB 에 행이 쌓이고(그 자체가
+# 공격 수단이 된다), 정상 유저의 거절(레벨·한도 등)과 섞여 보안 리포트에서 가려내기 어렵다.
+# 그래서 "요청 자체가 가짜인" 거절(주소 형식·차단 목록·TEST 스토어·남의 아바타·agent 에서 유도되지
+# 않았고 체인에도 없는 아바타)은 영수증을 만들지 않고 한 줄 로그로만 남긴다. 줄마다 `fake_request`
+# 표지가 있어 로그로 셀 수 있다. 정상 유저가 겪을 수 있는 거절(TIME_LIMIT·PURCHASE_LIMIT·
+# REQUIRED_LEVEL·NOT_ENOUGH_MILEAGE, 상품 없음, 유도는 맞는데 아직 안 보이는 아바타, 노드 조회 실패)은
+# 지금처럼 영수증을 남긴다.
+
+FAKE_REQUEST_MARK = "fake_request"
+FREE_ENDPOINT = "/purchase/free"
+MILEAGE_ENDPOINT = "/purchase/mileage"
+TAG_MALFORMED_ADDRESS = "MALFORMED_ADDRESS"
+TAG_AVATAR_NOT_DERIVED = "AVATAR_NOT_DERIVED"
+TAG_BANNED_ADDRESS = "BANNED_ADDRESS"
+TAG_TEST_STORE = "TEST_STORE_REJECTED"
+# 소유 확인 실패 중 노드 조회 자체가 실패한 경우의 사유 머리말(verify_avatar_owner_of 참고).
+#   이건 우리 쪽 장애일 수 있어 가짜 요청으로 치지 않는다 — 영수증을 남긴다.
+AVATAR_LOOKUP_FAILED = "Avatar lookup failed"
+AVATAR_NOT_OWNED = "Avatar is not owned by agent"
+AVATAR_NOT_FOUND = "Avatar not found on chain"
+_LOG_VALUE_MAX = 128
+
+
+def _log_value(value, keep_right: bool = False) -> str:
+    """로그 한 줄에 넣을 값. 주입 문자열이 줄을 나누거나 길어지지 않게 다듬는다.
+
+    `keep_right` 면 오른쪽 끝을 남긴다 — IP 사슬은 오른쪽이 믿을 수 있는 값이다.
+    """
+    if value is None:
+        return "-"
+    s = str(value)
+    s = s[-_LOG_VALUE_MAX:] if keep_right else s[:_LOG_VALUE_MAX]
+    return s.encode("unicode_escape").decode("ascii").replace(" ", "\\x20") or "-"
+
+
+# X-Forwarded-For 는 오른쪽 끝이 인그레스가 붙인(믿을 수 있는) 값이고 왼쪽은 클라이언트가 넣을 수 있다.
+#   왼쪽을 길게 채워 실제 주소를 밀어내지 못하게 오른쪽 몇 개만, 한 칸씩 잘라 남긴다.
+_XFF_KEEP_HOPS = 3
+_IP_HOP_MAX = 45  # IPv6 최대 표기 길이
+
+
+def request_client_ip(request: Optional[Request]) -> Optional[str]:
+    """요청 IP. `X-Forwarded-For` 오른쪽 끝 몇 개(쉼표 연결) → `X-Real-IP` → 소켓 상대 주소 순."""
+    if request is None:
+        return None
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        hops = [h.strip()[:_IP_HOP_MAX] for h in xff.split(",") if h.strip()]
+        if hops:
+            return ",".join(hops[-_XFF_KEEP_HOPS:])
+    real = request.headers.get("x-real-ip")
+    if real and real.strip():
+        return real.strip()[:_IP_HOP_MAX]
+    return request.client.host if request.client else None
+
+
+def reject_fake_request(
+    tag: str, endpoint: str, receipt: Receipt, reason: str, client_ip: Optional[str]
+) -> NoReturn:
+    """영수증을 저장하지 않고 한 줄 로그를 남긴 뒤 거절한다. `receipt` 는 세션에 넣지 않은 상태여야 한다."""
+    store = receipt.store.name if isinstance(receipt.store, Store) else receipt.store
+    planet = (
+        receipt.planet_id.decode("utf-8", "replace")
+        if isinstance(receipt.planet_id, bytes)
+        else receipt.planet_id
+    )
+    logger.warning(
+        f"[{tag}] {FAKE_REQUEST_MARK} endpoint={endpoint} reason={_log_value(reason)} "
+        f"agent={_log_value(receipt.agent_addr)} avatar={_log_value(receipt.avatar_addr)} "
+        f"store={_log_value(store)} planet={_log_value(planet)} "
+        f"ip={_log_value(client_ip, keep_right=True)}"
+    )
+    raise ValueError(reason)
+
+
+def screen_fake_request(
+    endpoint: str, receipt: Receipt, client_ip: Optional[str]
+) -> None:
+    """주소 형식·차단 목록·운영망 TEST 스토어·아바타 주소 유도 관계(강제 설정 시).
+    DB·노드를 건드리지 않는 검사라 상품 조회보다도 먼저 한다."""
+    bad = malformed_address_fields(receipt)
+    if bad:
+        reject_fake_request(
+            TAG_MALFORMED_ADDRESS,
+            endpoint,
+            receipt,
+            f"Invalid address format: {', '.join(bad)}",
+            client_ip,
+        )
+    hit = banned_address_fields(receipt)
+    if hit:
+        reject_fake_request(
+            TAG_BANNED_ADDRESS,
+            endpoint,
+            receipt,
+            f"Banned address: {', '.join(hit)}",
+            client_ip,
+        )
+    if is_test_store_on_prod(receipt.store):
+        name = receipt.store.name if isinstance(receipt.store, Store) else receipt.store
+        reject_fake_request(
+            TAG_TEST_STORE,
+            endpoint,
+            receipt,
+            f"{name} store is not allowed on {config.stage}",
+            client_ip,
+        )
+    # 유도 안 맞는 정상 아바타는 사실상 없다(운영 결정 2026-12-10) — 노드 조회 전에 끊는다.
+    #   설정을 끄면 `check_avatar_owner_before_receipt` 가 노드 답과 함께 판정한다(옛 아바타 허용).
+    if config.avatar_derivation_enforce and not is_derived_avatar(
+        receipt.agent_addr, receipt.avatar_addr
+    ):
+        reject_fake_request(
+            TAG_AVATAR_NOT_DERIVED,
+            endpoint,
+            receipt,
+            "Avatar address is not derived from agent address",
+            client_ip,
+        )
+
+
+def check_avatar_owner_before_receipt(
+    sess, tag: str, endpoint: str, receipt: Receipt, client_ip: Optional[str]
+) -> None:
+    """지급 대상 아바타가 체인에 있고 이 agent 소유인지 영수증 저장 **전에** 확인한다.
+
+    아바타 주소는 보통 agent 주소에서 유도된다(`is_derived_avatar`, lib9c `create_avatar2` 부터).
+    메인넷 초기 `create_avatar`(CreateAvatar0)는 클라이언트가 만든 무작위 주소를 받았으므로 유도
+    관계가 없는 정상 아바타도 있을 수 있었다. 기본(`avatar_derivation_enforce=True`)은 유도 불일치를
+    `screen_fake_request` 가 노드 전에 이미 끊으므로 여기 오는 건 유도가 맞는 쌍뿐이다. 설정을 끄면
+    유도 관계만으로 거절하지 않고 아래처럼 노드 답과 함께 판정한다.
+
+    - 본인 소유 → 통과. 유도 관계가 없으면 옛 아바타로 보고 `[LEGACY_AVATAR]` 한 줄을 남긴다.
+    - 남의 아바타 → 가짜 요청: 영수증 없이 `[{tag}] fake_request …`.
+    - 아바타 없음 + 유도 관계 없음 → 가짜 요청: 영수증 없이 `[AVATAR_NOT_DERIVED] fake_request …`.
+    - 아바타 없음 + 유도 관계 맞음 → INVALID 영수증. 헤드리스는 "없음"과 리졸버 오류·뒤처진 노드(막
+      만든 아바타가 아직 안 보임)를 같은 `avatar: null` 로 준다 — 정상 유저일 수 있다.
+    - 노드 조회 실패 → 지금처럼 거절하되(확인 못 한 채 지급·차감하지 않는다) INVALID 영수증을 남긴다.
+
+    노드를 부르는 동안 DB 연결을 쥐지 않도록 먼저 `sess.rollback()` 으로 읽기 트랜잭션을 끝내 연결을
+    풀에 돌려준다(이 시점까지 세션은 상품 SELECT 만 했다). 그 뒤 상품 속성을 읽으면 다시 조회한다.
+    """
+    sess.rollback()
+    owner_error = verify_avatar_owner(receipt)
+    derived = is_derived_avatar(receipt.agent_addr, receipt.avatar_addr)
+    if not owner_error:
+        if not derived:
+            logger.info(
+                f"[LEGACY_AVATAR] endpoint={endpoint} "
+                f"agent={receipt.agent_addr} avatar={receipt.avatar_addr}"
+            )
+        return
+    if owner_error == AVATAR_NOT_OWNED:
+        reject_fake_request(tag, endpoint, receipt, owner_error, client_ip)
+    if owner_error == AVATAR_NOT_FOUND and not derived:
+        reject_fake_request(
+            TAG_AVATAR_NOT_DERIVED,
+            endpoint,
+            receipt,
+            f"{owner_error} (address is not derived from agent)",
+            client_ip,
+        )
+    receipt.status = ReceiptStatus.INVALID
+    receipt.msg = owner_error
+    sess.add(receipt)
+    sess.commit()
+    sess.refresh(receipt)  # 로그에 uuid 를 남기려고 먼저 저장한다
+    logger.warning(
+        f"[{tag}] {receipt.uuid} :: {owner_error} :: "
+        f"agent={receipt.agent_addr} avatar={receipt.avatar_addr}"
+    )
+    raise ValueError(owner_error)
+
+
+# 헤드리스 GraphQL 질의. 주소는 문자열에 끼우지 않고 variables 로 넘긴다 — 예전엔 f-string 으로
+#   조립해서 avatar 에 `") { … }` 를 넣으면 질의 모양을 바꿀 수 있었다.
+AVATAR_LEVEL_QUERY = (
+    "query($avatarAddress: Address!) "
+    "{ stateQuery { avatar(avatarAddress: $avatarAddress) { level } } }"
+)
+AVATAR_OWNER_QUERY = (
+    "query($avatarAddress: Address!) "
+    "{ stateQuery { avatar(avatarAddress: $avatarAddress) { agentAddress } } }"
+)
+
+
+def verify_avatar_owner(receipt: Receipt) -> Optional[str]:
+    """`verify_avatar_owner_of` 를 영수증의 플래닛·agent·avatar 로 부른다."""
+    return verify_avatar_owner_of(
+        receipt.planet_id, receipt.agent_addr, receipt.avatar_addr
+    )
+
+
+def verify_avatar_owner_of(planet_id, agent_addr: str, avatar_addr: str) -> Optional[str]:
+    """아바타가 체인에 있고 `agent_addr` 소유인지 헤드리스에 묻는다.
+
+    None 이면 확인됨. 아니면 거절 사유를 돌려준다 — **노드 조회가 실패해도 거절 사유다**
+    (확인 못 한 채 되돌릴 수 없는 차감을 하지 않는다). 없는 아바타면 헤드리스는
+    `data.stateQuery.avatar = null` 과 errors 를 준다(2026-12-07 odin 실측).
+    """
+    resp = None
+    try:
+        gql_url = config.converted_gql_url_map[planet_id]
+        # `GQL(...)` 생성자는 스키마 introspection(timeout 없음)을 한다 — 토큰만 직접 만든다.
+        token = create_headless_token(config.headless_jwt_secret)
+        resp = requests.post(
+            gql_url,
+            json={
+                "query": AVATAR_OWNER_QUERY,
+                "variables": {"avatarAddress": avatar_addr},
+            },
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=5,
+        )
+    except Exception as e:  # noqa: BLE001 — 어떤 실패든 "확인 못 함"이다
+        return f"{AVATAR_LOOKUP_FAILED} :: {type(e).__name__}"
+    if resp.status_code != 200:
+        return f"{AVATAR_LOOKUP_FAILED} :: status={resp.status_code}"
+    try:
+        avatar = resp.json()["data"]["stateQuery"]["avatar"]
+    except (ValueError, KeyError, TypeError):
+        return f"{AVATAR_LOOKUP_FAILED} :: malformed response"
+    if avatar is None:
+        return AVATAR_NOT_FOUND
+    owner = avatar.get("agentAddress") if isinstance(avatar, dict) else None
+    if not owner or owner.lower() != agent_addr.lower():
+        return AVATAR_NOT_OWNED
+    return None
 
 
 # 시즌패스 `/api/user/upgrade` 가 InvalidUpgradeRequestError 로 거절할 때의 문구. 이 예외는
@@ -136,6 +443,23 @@ def save_purchase_signal(
     때마다 다시 보고되는데, 그때의 agent/avatar는 최초 구매자와 다를 수 있다.
     지급 대상은 최초 신호로 고정한다.
     """
+    # 이 신호의 주소가 배치에서 그대로 지급 대상이 된다. 형식이 틀린 주소는 기록하지 않는다
+    #   (빈 값은 아래 저장처럼 None 으로 기록한다 — 배치가 알림만 띄운다). 순수 검사라
+    #   DB 조회보다 먼저 한다. 검증한 값(`format_addr`)과 같은 값으로 저장한다.
+    agent_address = format_addr(agent_address) if agent_address else ""
+    avatar_address = format_addr(avatar_address) if avatar_address else ""
+    bad = [
+        x
+        for x in (agent_address, avatar_address)
+        if x and not is_valid_address(x)
+    ]
+    if bad:
+        logger.warning(
+            "[PURCHASE_LOG] 주소 형식이 틀린 결제 신호는 기록하지 않는다: "
+            f"agent={short_addr(agent_address)} avatar={short_addr(avatar_address)}"
+        )
+        return
+
     if sess.scalar(
         select(PurchaseSignal.id).where(
             PurchaseSignal.purchase_token == purchase_token
@@ -188,6 +512,7 @@ def log_request_product(
     product_id: str,
     order_id: Optional[str] = "",
     data: Optional[str] = "",
+    authorization: Annotated[Optional[str], Header()] = None,
     sess=Depends(session),
 ):
     """
@@ -204,6 +529,24 @@ def log_request_product(
 
     # 기록 실패가 클라이언트의 구매 흐름을 막아서는 안 된다: 로깅 엔드포인트다.
     if data == PURCHASE_SUCCESS_STAGE and order_id and product_id:
+        # 이 신호의 agent/avatar 가 배치에서 지급 대상이 된다. 설정을 켜면 요청자 증명이 있을 때만
+        #   기록한다 — 응답은 그대로 200(로깅 엔드포인트라 구매 흐름을 막지 않는다).
+        try:
+            check_requester(
+                authorization,
+                agent_address,
+                enforce=config.require_requester_auth_for_purchase_signal,
+                endpoint="GET /purchase/log",
+            )
+        except HTTPException:
+            logger.warning(
+                "[PURCHASE_LOG] 요청자 증명이 없어 결제 신호를 기록하지 않는다: "
+                f"order={order_id!r} sku={product_id!r} agent={short_addr(agent_address)}"
+            )
+            return JSONResponse(
+                status_code=200,
+                content=f"Order {order_id} for product {product_id} logged.",
+            )
         try:
             save_purchase_signal(
                 sess, planet_id, agent_address, avatar_address, product_id, order_id
@@ -217,6 +560,33 @@ def log_request_product(
     )
 
 
+def fetch_avatar_level(receipt: Receipt) -> Optional[int]:
+    """헤드리스에서 아바타 레벨을 읽는다. 노드 오류·아바타 없음·이상한 응답이면 None."""
+    gql_url = config.converted_gql_url_map[receipt.planet_id]
+    resp = None
+    try:
+        resp = requests.post(
+            gql_url,
+            json={
+                "query": AVATAR_LEVEL_QUERY,
+                "variables": {"avatarAddress": receipt.avatar_addr},
+            },
+            headers={
+                "Authorization": "Bearer "
+                + create_headless_token(config.headless_jwt_secret)
+            },
+            timeout=1,
+        )
+        level = resp.json()["data"]["stateQuery"]["avatar"]["level"]
+    except Exception as e:
+        logger.error(f"{resp.status_code} :: {resp.text}" if resp is not None else e)
+        return None
+    if isinstance(level, bool) or not isinstance(level, int):
+        logger.error(f"Unexpected avatar level for {receipt.avatar_addr}: {level!r}")
+        return None
+    return level
+
+
 def check_required_level(sess, receipt: Receipt, product: Product) -> Receipt:
     if product.required_level:
         cached_data = sess.scalar(
@@ -225,39 +595,31 @@ def check_required_level(sess, receipt: Receipt, product: Product) -> Receipt:
                 AvatarLevel.planet_id == receipt.planet_id,
             )
         )
-        if not cached_data:
-            cached_data = AvatarLevel(
-                agent_addr=receipt.agent_addr,
-                avatar_addr=receipt.avatar_addr,
-                planet_id=receipt.planet_id,
-                level=-1,
-            )
+        level = cached_data.level if cached_data else -1
 
         # Fetch and update current level
-        if cached_data.level < product.required_level:
-            gql_url = config.converted_gql_url_map[receipt.planet_id]
-
-            gql = GQL(gql_url, jwt_secret=config.headless_jwt_secret)
-            query = f"""{{ stateQuery {{ avatar (avatarAddress: "{receipt.avatar_addr}") {{ level}} }} }}"""
-            resp = None
-            try:
-                resp = requests.post(
-                    gql_url,
-                    json={"query": query},
-                    headers={"Authorization": f"Bearer {gql.create_token()}"},
-                    timeout=1,
-                )
-                cached_data.level = resp.json()["data"]["stateQuery"]["avatar"]["level"]
-            except Exception as e:
-                logger.error(f"{resp.status_code} :: {resp.text}" if resp else e)
-
-        # NOTE: Do not commit here to prevent unintended data save during process
-        sess.add(cached_data)
+        if level < product.required_level:
+            fetched = fetch_avatar_level(receipt)
+            # 조회에 실패하면(노드 오류·아바타 없음) 캐시를 만들거나 고치지 않는다 — 예전엔
+            #   level=-1 행이 새로 생겨 REQUIRED_LEVEL 영수증과 함께 커밋됐다.
+            if fetched is not None:
+                level = fetched
+                if cached_data is None:
+                    cached_data = AvatarLevel(
+                        agent_addr=receipt.agent_addr,
+                        avatar_addr=receipt.avatar_addr,
+                        planet_id=receipt.planet_id,
+                        level=fetched,
+                    )
+                else:
+                    cached_data.level = fetched
+                # NOTE: Do not commit here to prevent unintended data save during process
+                sess.add(cached_data)
 
         # Final check
-        if cached_data.level < product.required_level:
+        if level < product.required_level:
             receipt.status = ReceiptStatus.REQUIRED_LEVEL
-            msg = f"Avatar level {cached_data.level} does not met required level {product.required_level}"
+            msg = f"Avatar level {level} does not met required level {product.required_level}"
             receipt.msg = msg
             raise_error(sess, receipt, ValueError(msg))
 
@@ -734,6 +1096,17 @@ def _request_product(
     sess.commit()
     sess.refresh(receipt)
 
+    # 스토어 검증(= Google 일반 상품 ack) 전에 끊는다 — 확정 안 된 결제는 스토어가 자동환불한다.
+    reject_malformed_address(sess, receipt)
+    reject_test_store_on_prod(sess, receipt)
+    # 유료 결제는 스토어 영수증으로 결제가 확인된 것만 지급하므로 막지 않는다 — 관찰용 경고만.
+    if not is_derived_avatar(receipt.agent_addr, receipt.avatar_addr):
+        logger.warning(
+            f"[REQUEST_AVATAR_NOT_DERIVED] {receipt.uuid} :: "
+            f"agent={receipt.agent_addr} avatar={receipt.avatar_addr} "
+            f"store={getattr(receipt.store, 'name', receipt.store)}"
+        )
+
     if receipt_data.store not in (Store.APPLE, Store.APPLE_TEST, Store.WEB, Store.WEB_TEST) and not product:
         receipt.status = ReceiptStatus.INVALID
         raise_error(
@@ -795,12 +1168,7 @@ def _request_product(
         success, msg, purchase = validate_google(
             config.google_credential, receipt.package_name, order_id, product_id, token
         )
-        # FIXME: google API result may not include productId.
-        #  Can we get productId always?
-        # if purchase.productId != product.google_sku:
-        #     receipt.status = ReceiptStatus.INVALID
-        #     raise_error(sess, receipt, ValueError(
-        #         f"Invalid Product ID: Given {product.google_sku} is not identical to found from receipt: {purchase.productId}"))
+        # 응답 productId 와 요청 SKU 대조는 validate_google 이 한다(응답에 있을 때).
         if success:
             # 시즌패스는 지급(시즌패스 API) 결과를 본 뒤에 ack 한다 — 아래 시즌패스 분기와
             #   commit 뒤 블록. 여기서 ack 하면 지급이 막힌 결제(구매제한·중복 구매 등)의
@@ -954,6 +1322,10 @@ def _request_product(
             db_product=product
         )
 
+        if success and config.stage in PROD_STAGES and not purchase.livemode:
+            # 운영은 실결제만. 운영 키로 조회하면 원래 livemode 결제만 나오지만, 키 설정 사고에도
+            #   테스트 모드 결제가 지급으로 새지 않게 한 번 더 막는다.
+            success, msg = False, "payment is not livemode"
         if success:
             # 영수증 데이터 업데이트
             data = receipt_data.data.copy()
@@ -1253,7 +1625,7 @@ def _request_product(
                 #   재진입 시 200 VALID → 클라 consume → 돈만 내고 끝났다(중복 구매 사례).
                 logger.error(
                     f"[SP_REJECTED_BEFORE_GRANT] {receipt.uuid} :: "
-                    f"status={resp.status_code} store={receipt.store.name}"
+                    f"status={resp.status_code} store={getattr(receipt.store, 'name', receipt.store)}"
                 )
                 receipt.status = ReceiptStatus.INVALID
                 raise_error(sess, receipt, ValueError(msg))
@@ -1334,7 +1706,10 @@ def free_product(
     x_iap_packagename: Annotated[
         PackageName | None, Header()
     ] = PackageName.NINE_CHRONICLES_M,
+    authorization: Annotated[Optional[str], Header()] = None,
     sess=Depends(session),
+    # FastAPI 는 타입이 `Request` 인 것으로 주입한다 — `Optional[Request]` 로 바꾸면 주입되지 않는다.
+    request: Request = None,
 ):
     """
     # Purchase Free Product
@@ -1351,6 +1726,33 @@ def free_product(
     if not receipt_data.planetId:
         raise ReceiptNotFoundException("", "")
 
+    # 요청자가 이 agent 의 주인인지(app/requester_auth.py). 설정을 켜면 영수증을 만들기 전에 거절한다.
+    check_requester(
+        authorization,
+        receipt_data.agentAddress,
+        enforce=config.require_requester_auth_for_purchase,
+        endpoint="POST /purchase/free",
+    )
+
+    order_id = f"FREE-{uuid4()}"
+    receipt = Receipt(
+        store=receipt_data.store,
+        package_name=x_iap_packagename.value,
+        data={"SKU": receipt_data.sku, "OrderId": order_id},
+        agent_addr=receipt_data.agentAddress.lower(),
+        avatar_addr=receipt_data.avatarAddress.lower(),
+        order_id=order_id,
+        purchased_at=datetime.now(timezone.utc),
+        planet_id=receipt_data.planetId.value,
+    )
+    client_ip = request_client_ip(request)
+
+    # Validation
+    # 요청 자체가 가짜인 거절(주소 형식·차단 목록·운영망 TEST 스토어)은 영수증을 만들지 않는다
+    #   — 위 "가짜 요청 거절" 설명 참고. DB·노드를 쓰지 않는 검사라 상품 조회보다 먼저 한다.
+    #   영수증은 소유 확인까지 지난 뒤에 저장한다.
+    screen_fake_request(FREE_ENDPOINT, receipt, client_ip)
+
     product = sess.scalar(
         select(Product)
         .options(joinedload(Product.fav_list))
@@ -1364,23 +1766,7 @@ def free_product(
             ),
         )
     )
-    order_id = f"FREE-{uuid4()}"
-    receipt = Receipt(
-        store=receipt_data.store,
-        package_name=x_iap_packagename.value,
-        data={"SKU": receipt_data.sku, "OrderId": order_id},
-        agent_addr=receipt_data.agentAddress.lower(),
-        avatar_addr=receipt_data.avatarAddress.lower(),
-        order_id=order_id,
-        purchased_at=datetime.now(timezone.utc),
-        product_id=product.id if product is not None else None,
-        planet_id=receipt_data.planetId.value,
-    )
-    sess.add(receipt)
-    sess.commit()
-    sess.refresh(receipt)
-
-    # Validation
+    receipt.product_id = product.id if product is not None else None
     if not product:
         receipt.status = ReceiptStatus.INVALID
         receipt.msg = f"Product {receipt_data.sku} not exists or inactive"
@@ -1400,6 +1786,16 @@ def free_product(
                 f"Requested product {product.id}::{product.name} is not for free"
             ),
         )
+
+    # `/free` 도 무인증이라 남의 agent 로 그 사람의 무료 한도를 쓰고 내 아바타로 받을 수 있다
+    #   (2026-12-07 `/mileage` 탈취와 같은 구조). 시간·한도·레벨 검사보다 **먼저** 소유를 확인한다
+    #   — 없는 아바타가 레벨 -1 로 REQUIRED_LEVEL 이 되거나 한도에 걸려 정상 거절처럼 보이지 않게.
+    check_avatar_owner_before_receipt(
+        sess, "FREE_AVATAR_REJECTED", FREE_ENDPOINT, receipt, client_ip
+    )
+    sess.add(receipt)
+    sess.commit()
+    sess.refresh(receipt)
 
     if (
         product.open_timestamp and product.open_timestamp > datetime.now(timezone.utc)
@@ -1456,7 +1852,10 @@ def mileage_product(
     x_iap_packagename: Annotated[
         PackageName | None, Header()
     ] = PackageName.NINE_CHRONICLES_M,
+    authorization: Annotated[Optional[str], Header()] = None,
     sess=Depends(session),
+    # FastAPI 는 타입이 `Request` 인 것으로 주입한다 — `Optional[Request]` 로 바꾸면 주입되지 않는다.
+    request: Request = None,
 ):
     """
     # Purchase Mileage Product
@@ -1473,6 +1872,33 @@ def mileage_product(
     if not receipt_data.planetId:
         raise ReceiptNotFoundException("", "")
 
+    # 요청자가 이 agent 의 주인인지(app/requester_auth.py). 설정을 켜면 영수증을 만들기 전에 거절한다.
+    check_requester(
+        authorization,
+        receipt_data.agentAddress,
+        enforce=config.require_requester_auth_for_purchase,
+        endpoint="POST /purchase/mileage",
+    )
+
+    order_id = f"MILE-{uuid4()}"
+    receipt = Receipt(
+        store=receipt_data.store,
+        package_name=x_iap_packagename.value,
+        data={"SKU": receipt_data.sku, "OrderId": order_id},
+        agent_addr=receipt_data.agentAddress.lower(),
+        avatar_addr=receipt_data.avatarAddress.lower(),
+        order_id=order_id,
+        purchased_at=datetime.now(timezone.utc),
+        planet_id=receipt_data.planetId.value,
+    )
+    client_ip = request_client_ip(request)
+
+    # Validation
+    # 요청 자체가 가짜인 거절(주소 형식·차단 목록·운영망 TEST 스토어)은 영수증을 만들지 않는다
+    #   — 위 "가짜 요청 거절" 설명 참고. DB·노드를 쓰지 않는 검사라 상품 조회보다 먼저 한다.
+    #   영수증은 소유 확인까지 지난 뒤에 저장한다.
+    screen_fake_request(MILEAGE_ENDPOINT, receipt, client_ip)
+
     product = sess.scalar(
         select(Product)
         .options(joinedload(Product.fav_list))
@@ -1486,23 +1912,7 @@ def mileage_product(
             ),
         )
     )
-    order_id = f"MILE-{uuid4()}"
-    receipt = Receipt(
-        store=receipt_data.store,
-        package_name=x_iap_packagename.value,
-        data={"SKU": receipt_data.sku, "OrderId": order_id},
-        agent_addr=receipt_data.agentAddress.lower(),
-        avatar_addr=receipt_data.avatarAddress.lower(),
-        order_id=order_id,
-        purchased_at=datetime.now(timezone.utc),
-        product_id=product.id if product is not None else None,
-        planet_id=receipt_data.planetId.value,
-    )
-    sess.add(receipt)
-    sess.commit()
-    sess.refresh(receipt)
-
-    # Validation
+    receipt.product_id = product.id if product is not None else None
     if not product:
         receipt.status = ReceiptStatus.INVALID
         receipt.msg = f"Product {receipt_data.sku} not exists or inactive"
@@ -1522,6 +1932,18 @@ def mileage_product(
                 f"Requested product {product.id}::{product.name} is not mileage product"
             ),
         )
+
+    # 마일리지 차감은 되돌릴 수 없다. 지급 대상 아바타가 체인에 있고 이 agent 소유인지 확인한다
+    #   — 없는 아바타로 사면 차감만 되고 지급 tx 는 FailedLoadStateException 으로 실패한다
+    #   (2026-12-07 receipt 3008441). 노드 조회가 실패해도 차감하지 않는다.
+    #   잔액·레벨·한도 검사보다 **먼저** 한다: 가짜 agent 는 잔액이 0 이라 잔액 검사가 먼저면
+    #   NOT_ENOUGH_MILEAGE 로 정상 거절처럼 보이고, `get_mileage` 가 그 agent 의 Mileage 행까지 만든다.
+    check_avatar_owner_before_receipt(
+        sess, "MILEAGE_AVATAR_REJECTED", MILEAGE_ENDPOINT, receipt, client_ip
+    )
+    sess.add(receipt)
+    sess.commit()
+    sess.refresh(receipt)
 
     if (
         product.open_timestamp and product.open_timestamp > datetime.now(timezone.utc)
@@ -1589,6 +2011,7 @@ def purchase_history(
     limit: int = 10,
     epoch: Optional[datetime] = None,
     product_id: Optional[int] = None,
+    authorization: Annotated[Optional[str], Header()] = None,
     sess=Depends(session),
 ):
     """
@@ -1601,6 +2024,17 @@ def purchase_history(
     :param product_id: Optional. If product_id provided, search only this product's purchase history.
     :return: receipt detail list.
     """
+    # 무인증 조회라 남의 구매 이력을 훑는 데 쓰였다(2026-12-07). 주소 형식이 틀리면 DB 전에 거절하고,
+    #   설정을 켜면 본인(또는 서비스)만 조회한다. 영수증은 `0x`+소문자로 저장돼 있어 같은 값으로 찾는다.
+    agent_addr = format_addr(agent_addr)
+    if not is_valid_address(agent_addr):
+        raise ValueError("Invalid address format: agent_addr")
+    check_requester(
+        authorization,
+        agent_addr,
+        enforce=config.require_requester_auth_for_lookup,
+        endpoint="GET /purchase/history",
+    )
     q = (
         select(Receipt)
         .join(Receipt.product)  # Receipt -> Product

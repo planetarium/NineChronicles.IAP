@@ -24,6 +24,16 @@ class TestRedeemCode:
         finally:
             app.dependency_overrides.pop(app_session, None)
 
+    @pytest.fixture(autouse=True)
+    def avatar_owned(self, monkeypatch):
+        """코드 소진 전 확인(플래닛 노드 설정·아바타 소유 = 헤드리스 조회)은 이 파일의 관심 밖이라
+        통과시킨다. 그 확인 자체는 tests/api/test_security_hardening.py 가 고정한다."""
+        import app.api.redeem as redeem_module
+        from app.config import config as app_config
+
+        monkeypatch.setattr(redeem_module, "verify_avatar_owner_of", lambda *_a: None)
+        monkeypatch.setitem(app_config.gql_url_map, "0x000000000000", "http://localhost/graphql")
+
     @pytest.fixture
     def valid_jwt_token(self):
         """유효한 JWT 토큰 생성"""

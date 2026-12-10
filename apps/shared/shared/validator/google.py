@@ -43,6 +43,15 @@ def validate_google(
                 f"Order ID mismatch from request and token: {order_id} :: {resp.orderId}",
                 resp,
             )
+        # 응답 productId 가 요청 SKU 와 다르면 거절한다 — 싼 SKU 구매 토큰을 비싼 SKU 로 내밀어도
+        #   API 가 거부하는지 문서가 보장하지 않는다(2026-12-07 점검). productId 는 "May not be
+        #   present" 라 없으면 대조하지 않는다(요청 SKU 로 조회한 결과다).
+        if resp.productId is not None and resp.productId != sku:
+            return (
+                False,
+                f"Product ID mismatch from request and token: {sku} :: {resp.productId}",
+                resp,
+            )
         return True, "", resp
 
     except Exception as e:

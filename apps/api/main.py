@@ -1,3 +1,6 @@
+from typing import Optional
+from uuid import uuid4
+
 import structlog
 import uvicorn
 from fastapi import FastAPI
@@ -19,12 +22,28 @@ logger = structlog.get_logger(__name__)
 
 __VERSION__ = "0.1.0"
 
+
+def api_docs_urls(stage: str, expose: Optional[bool]) -> dict:
+    """/docs·/redoc·/openapi.json 경로. 운영(PROD_STAGES)은 기본으로 끈다.
+
+    운영의 openapi.json 이 무인증으로 열려 있어 전 엔드포인트·스키마가 그대로 보였다(2026-12-07
+    `/openapi.json`·`/docs`·`/redoc` 요청 확인). 클라이언트 코드 생성은 인터널 문서로 한다.
+    `API_EXPOSE_API_DOCS` 로 어느 쪽이든 덮을 수 있다.
+    """
+    if expose is None:
+        expose = stage not in PROD_STAGES
+    if not expose:
+        return {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    return {"docs_url": "/docs", "redoc_url": "/redoc", "openapi_url": "/openapi.json"}
+
+
 app = FastAPI(
     title="Nine Chronicles In-app Purchase Validation Service",
     description="",
     version=__VERSION__,
     debug=config.debug,
     openapi_prefix=f"/{config.stage}",
+    **api_docs_urls(config.stage, config.expose_api_docs),
 )
 
 
@@ -88,9 +107,17 @@ def handle_receipt_not_found(request: Request, e: ReceiptNotFoundException):
 def handle_500(request, e):
     """
     This can cause Exception inside itself: Please track https://github.com/tiangolo/fastapi/discussions/8647
+
+    응답에 예외 원문을 싣지 않는다 — IntegrityError 면 SQL 문·컬럼·파라미터가 그대로 나갔다
+    (2026-12-07). 상세는 로그에 남기고, 응답에는 로그를 찾을 error_id 만 준다.
     """
-    return JSONResponse(status_code=HTTP_500_INTERNAL_SERVER_ERROR,
-                        content=f"An unexpected error occurred. Please contact to administrator. :: {str(e)}")
+    error_id = uuid4().hex[:12]
+    # 트레이스백은 Starlette 가 이 핸들러 뒤에 예외를 다시 던져 서버 로그에 남는다 — 여기선 id 만 잇는다.
+    logger.error(f"[UNHANDLED_ERROR] error_id={error_id} :: {type(e).__name__}: {e}")
+    return JSONResponse(
+        status_code=HTTP_500_INTERNAL_SERVER_ERROR,
+        content=f"An unexpected error occurred. Please contact to administrator. :: error_id={error_id}",
+    )
 
 
 @app.get("/ping", tags=["Default"])
