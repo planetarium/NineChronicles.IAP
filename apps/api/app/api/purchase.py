@@ -239,7 +239,8 @@ def reject_fake_request(
 def screen_fake_request(
     endpoint: str, receipt: Receipt, client_ip: Optional[str]
 ) -> None:
-    """주소 형식·차단 목록·운영망 TEST 스토어. DB·노드를 건드리지 않는 검사라 상품 조회보다도 먼저 한다."""
+    """주소 형식·차단 목록·운영망 TEST 스토어·아바타 주소 유도 관계(강제 설정 시).
+    DB·노드를 건드리지 않는 검사라 상품 조회보다도 먼저 한다."""
     bad = malformed_address_fields(receipt)
     if bad:
         reject_fake_request(
@@ -267,6 +268,18 @@ def screen_fake_request(
             f"{name} store is not allowed on {config.stage}",
             client_ip,
         )
+    # 유도 안 맞는 정상 아바타는 사실상 없다(운영 결정 2026-12-10) — 노드 조회 전에 끊는다.
+    #   설정을 끄면 `check_avatar_owner_before_receipt` 가 노드 답과 함께 판정한다(옛 아바타 허용).
+    if config.avatar_derivation_enforce and not is_derived_avatar(
+        receipt.agent_addr, receipt.avatar_addr
+    ):
+        reject_fake_request(
+            TAG_AVATAR_NOT_DERIVED,
+            endpoint,
+            receipt,
+            "Avatar address is not derived from agent address",
+            client_ip,
+        )
 
 
 def check_avatar_owner_before_receipt(
@@ -276,7 +289,9 @@ def check_avatar_owner_before_receipt(
 
     아바타 주소는 보통 agent 주소에서 유도된다(`is_derived_avatar`, lib9c `create_avatar2` 부터).
     메인넷 초기 `create_avatar`(CreateAvatar0)는 클라이언트가 만든 무작위 주소를 받았으므로 유도
-    관계가 없는 정상 아바타도 있다 — 그래서 유도 관계만으로 거절하지 않고 노드 답과 함께 판정한다.
+    관계가 없는 정상 아바타도 있을 수 있었다. 기본(`avatar_derivation_enforce=True`)은 유도 불일치를
+    `screen_fake_request` 가 노드 전에 이미 끊으므로 여기 오는 건 유도가 맞는 쌍뿐이다. 설정을 끄면
+    유도 관계만으로 거절하지 않고 아래처럼 노드 답과 함께 판정한다.
 
     - 본인 소유 → 통과. 유도 관계가 없으면 옛 아바타로 보고 `[LEGACY_AVATAR]` 한 줄을 남긴다.
     - 남의 아바타 → 가짜 요청: 영수증 없이 `[{tag}] fake_request …`.

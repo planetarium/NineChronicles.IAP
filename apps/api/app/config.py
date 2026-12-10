@@ -144,6 +144,13 @@ class Settings(BaseSettings):
     #   env `API_BANNED_ADDRESSES`. 비우면 아무도 막지 않는다.
     banned_addresses: str = ""
 
+    # 아바타 주소 유도 관계 강제 — 무료·마일리지 구매(/free·/mileage)에서 avatar 가 agent 의 슬롯 0~2
+    #   유도 주소(lib9c `avatar-state-{slot}`)가 아니면 노드·상품 조회 전에 영수증 없이 거절한다
+    #   (로그 `[AVATAR_NOT_DERIVED] fake_request …`). 유도 안 맞는 정상 아바타는 사실상 없다고 본다
+    #   (운영 결정 2026-12-10). 끄면(env `API_AVATAR_DERIVATION_ENFORCE=false`) 노드 소유 확인으로
+    #   넘기고, 본인 소유면 옛 아바타로 보고 `[LEGACY_AVATAR]` 를 남기며 지급한다.
+    avatar_derivation_enforce: bool = True
+
     @property
     def banned_address_set(self) -> frozenset:
         out = set()
