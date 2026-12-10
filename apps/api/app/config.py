@@ -107,8 +107,9 @@ class Settings(BaseSettings):
     require_requester_auth_for_purchase_signal: bool = False
     require_requester_auth_for_lookup: bool = False
 
-    # 운영 차단 목록 — 구매 계열(/request·/free·/mileage)에서 agent 또는 avatar 가 여기 있으면
-    #   지급·마일리지 처리 전에 INVALID 로 닫는다(로그 `[BANNED_ADDRESS]`). 쉼표·공백 구분, 대소문자·0x 무관.
+    # 운영 차단 목록 — 무료·마일리지 구매(/free·/mileage)에서 agent 또는 avatar 가 여기 있으면
+    #   지급·마일리지 처리 전에 영수증 없이 거절한다(로그 `[BANNED_ADDRESS] fake_request …`).
+    #   유료 결제(/request)는 막지 않는다. 쉼표·공백 구분, 대소문자·0x 무관.
     #   env `API_BANNED_ADDRESSES`. 비우면 아무도 막지 않는다.
     banned_addresses: str = ""
 

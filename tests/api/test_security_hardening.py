@@ -46,7 +46,8 @@ from shared.schemas.receipt import FreeReceiptSchema, ReceiptSchema
 API_ROOT = os.path.join(os.path.dirname(__file__), "..", "..", "apps", "api")
 
 AGENT = "0x12345678901234567890123456789012345678ab"
-AVATAR = "0x0987654321098765432109876543210987654321"
+# AGENT 의 아바타 슬롯 0 주소(lib9c `avatar-state-0` 유도) — /free·/mileage 는 유도 관계부터 본다.
+AVATAR = "0x1a3e21fd1332f3b17602bb291a4cbed4ff05e6f1"
 PLANET = PlanetID.ODIN_INTERNAL
 
 # ArenaService.Tests/Auth/ES256KAuthenticationHandlerTests.cs 의 실제 토큰(C# Libplanet 이 서명).
@@ -416,10 +417,13 @@ class FakeSession:
 
 
 def free_schema(agent=AGENT):
+    from shared.utils.address import derive_avatar_address
+
     return FreeReceiptSchema(
         sku="g_test_sku",
         agentAddress=agent,
-        avatarAddress=AVATAR,
+        # 서명자 agent 가 시험마다 달라서 그 agent 의 슬롯 0 아바타를 쓴다(/free·/mileage 는 유도 관계부터 본다).
+        avatarAddress=derive_avatar_address(agent.lower(), 0),
         store=Store.GOOGLE,
         planetId=PLANET.value.decode(),
     )
