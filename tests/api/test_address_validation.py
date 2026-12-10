@@ -1062,9 +1062,65 @@ def test_required_level_success_updates_cache(purchase_api, node):
 # ---------------------------------------------------------------- 아바타 주소 유도 관계
 
 
-# 옛 `create_avatar`(CreateAvatar0, 메인넷 초기)는 클라이언트가 만든 무작위 주소를 받았다 —
-#   유도 관계가 없는 정상 아바타가 있다. 유도 관계만으로 거절하지 않고 노드 답과 함께 판정한다.
+# 옛 `create_avatar`(CreateAvatar0, 메인넷 초기)는 클라이언트가 만든 무작위 주소를 받았다.
+#   운영 결정(2026-12-10)으로 기본은 유도 불일치를 노드 전에 끊는다(`avatar_derivation_enforce`).
+#   아래 `derivation_off` 시험들은 설정을 끈 옛 동작 — 노드 답과 함께 판정 — 을 고정한다.
 LEGACY_AVATAR = "0x" + "2" * 40  # AGENT 에서 유도되지 않은 주소
+
+
+@pytest.fixture
+def derivation_off(monkeypatch, purchase_api):
+    monkeypatch.setattr(purchase_api.config, "avatar_derivation_enforce", False)
+
+
+def test_derivation_enforced_by_default(purchase_api):
+    from app.config import Settings  # noqa: F401 — purchase_api 픽스처가 경로를 잡은 뒤
+
+    assert Settings.model_fields["avatar_derivation_enforce"].default is True
+
+
+@pytest.mark.parametrize("endpoint", ["free", "mileage"])
+@pytest.mark.parametrize(
+    "agent, avatar",
+    [
+        pytest.param(OTHER_AGENT, LEGACY_AVATAR, id="fake-pair"),
+        pytest.param(AGENT, LEGACY_AVATAR, id="random-avatar"),
+        pytest.param(AGENT, BANNED_AVATAR, id="avatar-of-other-agent"),
+    ],
+)
+def test_enforced_not_derived_rejected_before_db_and_node(
+    purchase_api, mileage_setup, node, worker, endpoint, agent, avatar
+):
+    """강제(기본): 유도 불일치는 상품 조회·노드 조회 없이 영수증 없이 닫는다. 노드가 본인 소유라고
+    답할 상황이어도(옛 아바타) 묻지 않는다."""
+    node.reply = avatar_response(agent)
+    sess, call = _setup(endpoint, mileage_setup)
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(
+        ValueError, match="not derived"
+    ):
+        call(purchase_api, sess, free_schema(agent, avatar))
+
+    assert sess.scalar_calls == 0
+    assert node.calls == []
+    assert_no_receipt(sess)
+    lines = fake_request_logs(logs, "AVATAR_NOT_DERIVED")
+    assert len(lines) == 1
+    assert f"endpoint=/purchase/{endpoint}" in lines[0]
+    assert not any(x["event"].startswith("[LEGACY_AVATAR]") for x in logs)
+    assert worker == []
+    assert mileage_setup[1].mileage == 500
+
+
+def test_enforced_ban_list_still_wins(purchase_api, banned, node, worker):
+    """차단된 agent 는 유도 관계와 무관하게 BANNED_ADDRESS 로 집계된다."""
+    sess = FakeSession(make_product(ProductType.FREE))
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(ValueError, match="^Banned"):
+        call_free(purchase_api, sess, free_schema(BANNED_AGENT, LEGACY_AVATAR))
+
+    assert len(fake_request_logs(logs, "BANNED_ADDRESS")) == 1
+    assert fake_request_logs(logs, "AVATAR_NOT_DERIVED") == []
 
 
 def _setup(endpoint, mileage_setup):
@@ -1077,7 +1133,7 @@ def _setup(endpoint, mileage_setup):
 
 @pytest.mark.parametrize("endpoint", ["free", "mileage"])
 def test_not_derived_and_missing_avatar_is_fake(
-    purchase_api, mileage_setup, node, worker, endpoint
+    purchase_api, derivation_off, mileage_setup, node, worker, endpoint
 ):
     """유도 관계도 없고 체인에도 없는 아바타는 가짜 요청 — 영수증 없이 `[AVATAR_NOT_DERIVED]`."""
     node.reply = avatar_response(None)
@@ -1099,7 +1155,7 @@ def test_not_derived_and_missing_avatar_is_fake(
 
 @pytest.mark.parametrize("endpoint", ["free", "mileage"])
 def test_not_derived_but_owned_avatar_is_legacy_and_granted(
-    purchase_api, mileage_setup, node, worker, endpoint
+    purchase_api, derivation_off, mileage_setup, node, worker, endpoint
 ):
     """유도 관계가 없어도 노드상 본인 소유면 옛 아바타로 보고 정상 지급한다(관찰용 `[LEGACY_AVATAR]`)."""
     node.reply = avatar_response(AGENT)
@@ -1127,7 +1183,9 @@ def test_derived_owned_avatar_has_no_legacy_log(purchase_api, node, worker):
 
 
 @pytest.mark.parametrize("avatar", [LEGACY_AVATAR, AVATAR], ids=["not-derived", "derived"])
-def test_other_agents_avatar_is_fake_either_way(purchase_api, node, worker, avatar):
+def test_other_agents_avatar_is_fake_either_way(
+    purchase_api, derivation_off, node, worker, avatar
+):
     node.reply = avatar_response(OTHER_AGENT)
     sess = FakeSession(make_product(ProductType.FREE))
 
@@ -1343,7 +1401,9 @@ def test_free_missing_product_keeps_receipt(purchase_api, node, worker):
 
 
 @pytest.mark.parametrize("endpoint", ["free_product", "mileage_product"])
-def test_fake_request_leaves_session_clean(purchase_api, db_session, node, worker, endpoint):
+def test_fake_request_leaves_session_clean(
+    purchase_api, derivation_off, db_session, node, worker, endpoint
+):
     """FakeSession 은 add/commit 호출만 센다. 실제 Session 에서도 가짜 거절 뒤 세션에 들어간 것
     (autoflush·cascade 포함)과 저장된 영수증이 없는지 본다."""
     from sqlalchemy import event, func, select
@@ -1421,3 +1481,28 @@ def test_grant_after_rollback_reloads_product(
     assert receipt.status == ReceiptStatus.VALID
     assert receipt.product_id == product.id
     assert len(worker) == 1
+
+
+
+@pytest.mark.parametrize("endpoint", ["free_product", "mileage_product"])
+def test_enforced_not_derived_issues_no_sql(purchase_api, db_session, node, worker, endpoint):
+    """강제(기본): 실제 Session 에서도 유도 불일치 요청은 SQL 을 하나도 내지 않는다."""
+    from sqlalchemy import event
+
+    statements = []
+    conn = db_session.connection()
+    listener = lambda *a, **_kw: statements.append(a[2])  # noqa: E731
+    event.listen(conn, "before_cursor_execute", listener)
+    try:
+        with pytest.raises(ValueError, match="not derived"):
+            getattr(purchase_api, endpoint)(
+                free_schema(AGENT, LEGACY_AVATAR),
+                x_iap_packagename=PackageName.NINE_CHRONICLES_M,
+                sess=db_session,
+            )
+    finally:
+        event.remove(conn, "before_cursor_execute", listener)
+
+    assert statements == []
+    assert not db_session.new and not db_session.dirty
+    assert node.calls == []
