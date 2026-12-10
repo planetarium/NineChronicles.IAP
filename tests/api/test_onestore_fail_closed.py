@@ -182,7 +182,8 @@ class TestOneStoreFailClosed:
         """
         import inspect
 
-        src = inspect.getsource(purchase_api.request_product)
+        # 본체는 _request_product(공개 /request 는 V8 거부 뒤 위임하는 얇은 래퍼)
+        src = inspect.getsource(purchase_api._request_product)
         gate = src.index("ONESTORE_NOT_CONFIGURED")
         create = src.index("receipt = Receipt(")
         assert gate < create, (

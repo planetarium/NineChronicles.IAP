@@ -186,13 +186,14 @@ def test_no_store_filter_by_default(captured):
 
 
 def test_spend_stores_mainnet_are_real_payments_only():
-    """메인넷: 쿠폰(REDEEM)·테스트 스토어는 '지출'이 아니다 — 세면 쿠폰이 환전 가능 포인트가 된다."""
+    """메인넷: 쿠폰(REDEEM)·테스트 스토어는 '지출'이 아니다 — 세면 쿠폰이 환전 가능 포인트가 된다.
+    V8(VX)은 실제 결제(V8 플랫폼 화폐)라 웹 결제(WEB)와 같이 센다."""
     for stage in ("mainnet", "production"):
-        assert set(spend_counted_stores(stage)) == {Store.APPLE, Store.GOOGLE, Store.WEB, Store.ONESTORE}
+        assert set(spend_counted_stores(stage)) == {Store.APPLE, Store.GOOGLE, Store.WEB, Store.ONESTORE, Store.V8}
 
 
 def test_spend_stores_non_prod_include_test_stores_but_never_redeem():
     """인터널 QA 는 WEB_TEST/TEST 로 결제한다 — 막으면 결제 미션을 시험할 수 없다. REDEEM 은 어디서도 안 센다."""
     got = set(spend_counted_stores("internal"))
-    assert {Store.TEST, Store.WEB_TEST, Store.GOOGLE_TEST, Store.APPLE_TEST, Store.GOOGLE, Store.APPLE, Store.WEB, Store.ONESTORE} <= got
+    assert {Store.TEST, Store.WEB_TEST, Store.GOOGLE_TEST, Store.APPLE_TEST, Store.GOOGLE, Store.APPLE, Store.WEB, Store.ONESTORE, Store.V8, Store.V8_TEST} <= got
     assert Store.REDEEM not in got

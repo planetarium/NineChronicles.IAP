@@ -18,6 +18,7 @@ class Settings(BaseSettings):
         "com.planetariumlabs.ninechroniclesmobile": "http://localhost",
         "com.planetariumlabs.ninechroniclesmobilek": "http://localhost",
         "com.planetariumlabs.ninechroniclesweb": "http://localhost",
+        "com.planetariumlabs.ninechroniclesv8": "http://localhost",
     }
 
     backoffice_jwt_secret: str
@@ -94,6 +95,36 @@ class Settings(BaseSettings):
     # 운영 알림(화이트리스트 변경·뽑기 풀 변경). 워커의 WORKER_IAP_ALERT_WEBHOOK_URL 과
     #   **같은 값**(같은 Slack 채널)을 넣는다.
     iap_alert_webhook_url: Optional[str] = None
+
+    # ── V8(Verse8) VX 결제 (app/api/v8.py) ─────────────────────────────────────────────
+    #: 긴급 차단(fail-closed). False 면 /api/v8/intent 가 503 — 이미 결제된 알림(/webhook)은 계속 받아 지급한다.
+    v8_payment_enabled: bool = False
+    #: 허용 verse → 허용 플래닛 hex 목록. 예: {"<verseId>": ["0x100000000000"]}
+    v8_verses: dict[str, list[str]] = {}
+    #: 게임 토큰 서명자 공개 주소(기본 = V8 운영 서명자). 인터널·로컬 시험은 시험 키 주소로.
+    v8_game_token_signer: str = "0x5D8Fd7bbA0733d5fa35E701198F5E62Ba490B4e5"
+    #: 외부 전달 HMAC 비밀(verse_external_trigger.secret 과 같은 값). 없으면 /webhook 503.
+    v8_webhook_secret: Optional[str] = None
+    v8_webhook_tolerance_seconds: int = 300
+    #: V8 meme-api — 판매 조회·환불(verse 소유자 토큰). 로컬 시험은 가짜 서버 주소.
+    v8_api_base: str = "https://v8-meme-api.verse8.io"
+    v8_owner_token: Optional[str] = None
+    #: 받아들이는 판매 스테이지. 메인넷 = PROD 만, 인터널 = PROD·PREVIEW(VX 차감 없는 시험).
+    v8_allowed_stages: list[str] = ["PROD"]
+    #: 주문 대기(같은 V8 계정·상품 1개) / 결제 알림 대조 마감
+    v8_order_pending_seconds: int = 300
+    v8_order_match_seconds: int = 1800
+    #: 게임(iframe) 출처 — /api/v8/* 와 게임이 읽는 경로의 CORS. 정확한 출처만(예 https://<verseId>.verse8.games)
+    v8_cors_origins: list[str] = []
+
+    @property
+    def v8_store(self):
+        """V8 영수증 store — 메인넷 V8, 그 밖 V8_TEST(WEB/WEB_TEST 와 같은 배포 단위 구분)."""
+        from shared.enums import Store
+
+        from shared.consts import PROD_STAGES
+
+        return Store.V8 if self.stage in PROD_STAGES else Store.V8_TEST
 
     # 요청자 증명 강제 여부(app/requester_auth.py). **기본은 꺼짐** — 꺼져 있으면 토큰을 검증해
     #   로그만 남기고 거절하지 않는다(클라이언트가 토큰을 붙이기 전까지 기존 동작 그대로).

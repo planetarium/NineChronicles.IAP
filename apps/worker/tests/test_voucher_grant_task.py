@@ -152,7 +152,7 @@ class TestGrantableStores:
         #   "production" 만 보면 메인넷에서 샌드박스 영수증이 진짜 NCG 바우처를 받는다.
         with patch.object(vg.config, "stage", "mainnet"):
             s = vg._grantable_stores()
-        assert s == {Store.APPLE, Store.GOOGLE, Store.WEB, Store.ONESTORE}
+        assert s == {Store.APPLE, Store.GOOGLE, Store.WEB, Store.ONESTORE, Store.V8}  # V8(VX) = 실 결제
 
     def test_nonprod_includes_sandbox(self):
         with patch.object(vg.config, "stage", "development"):
@@ -428,3 +428,13 @@ class TestEnrollOrderBy:
 
     def test_no_cutoff_keeps_id_order(self):
         assert [c.key for c in vg.enroll_order_by(None)] == ["id"]
+
+
+def test_v8_vx_stores_get_vouchers_as_pc():
+    """V8(VX) 결제도 실 결제 — 원작 모바일 상점 결제처럼 바우처 대상. 플랫폼은 웹이라 WEB 과 같은 PC."""
+    from shared.enums import Store
+
+    import app.tasks.voucher_grant_task as vg
+
+    assert Store.V8 in vg._PROD_STORES and Store.V8_TEST in vg._TEST_STORES
+    assert vg.platform_for_store(Store.V8) == "PC" and vg.platform_for_store(Store.V8_TEST) == "PC"
