@@ -8,3 +8,4 @@ from app.tasks.tracker import track_tx
 from app.tasks.voucher_grant_task import grant_vouchers
 from app.tasks.voucher_reconcile_task import reconcile_vouchers
 from app.tasks.reconcile_purchase_signal import reconcile_purchase_signal
+from app.tasks.v8_reprocess import v8_reprocess

@@ -637,6 +637,65 @@ def import_prices_endpoint(request: ImportPricesRequest, sess=Depends(session)):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+class V8PriceSyncResult(BaseModel):
+    dry_run: bool
+    created: int
+    updated: int
+    unchanged: int
+    skipped_no_usd: int
+    rows: List[dict]
+
+
+@router.post("/prices/v8/sync", response_model=V8PriceSyncResult)
+def sync_v8_prices_endpoint(dry_run: bool = True, sess=Depends(session)):
+    """
+    V8 VX 가격 행 맞추기 — 유료(IAP) 상품마다 `Price(store=V8, currency='VX', price=round(USD×100))`.
+    가격표 규칙(설계 H2 확정): VX = USD × 100 (V8 VX Shop 안내 100 VX ≈ $1). 기준 USD 는 그 상품의 USD 가격 행
+    (Google 스토어 행 우선). 기본은 드라이런 — `dry_run=false` 로 적용. 무료·마일리지 상품은 대상이 아니다.
+    """
+    from shared.utils.v8 import vx_price_from_usd
+
+    products = sess.scalars(select(Product).where(Product.product_type == ProductType.IAP)).all()
+    created = updated = unchanged = skipped = 0
+    rows = []
+    for product in products:
+        # 구글 가격 동기화(shared/utils/google.py)가 매번 새 행을 넣고 옛 행을 끄므로 켜진 최신 USD 행을 쓴다(구글 행 우선)
+        usd_rows = sess.scalars(
+            select(Price).where(Price.product_id == product.id, Price.currency == "USD")
+            .order_by(Price.active.desc(), Price.id.desc())
+        ).all()
+        usd = next((p for p in usd_rows if p.store == Store.GOOGLE), usd_rows[0] if usd_rows else None)
+        if usd is None or float(usd.price) <= 0:
+            skipped += 1
+            continue
+        vx = vx_price_from_usd(float(usd.price))
+        cur = sess.scalar(
+            select(Price).where(Price.product_id == product.id, Price.store == Store.V8, Price.currency == "VX")
+            .order_by(Price.id.desc()).limit(1)
+        )
+        action = "unchanged"
+        if cur is None:
+            action = "create"
+            created += 1
+            if not dry_run:
+                sess.add(Price(product_id=product.id, store=Store.V8, currency="VX", price=vx,
+                               regular_price=vx_price_from_usd(float(usd.regular_price or usd.price)),
+                               discount=usd.discount or 0, active=True))
+        elif int(cur.price) != vx:
+            action = "update"
+            updated += 1
+            if not dry_run:
+                cur.price = vx
+                cur.active = True
+        else:
+            unchanged += 1
+        rows.append({"product_id": product.id, "sku": product.google_sku, "usd": float(usd.price), "vx": vx, "action": action})
+    if not dry_run:
+        sess.commit()
+    return V8PriceSyncResult(dry_run=dry_run, created=created, updated=updated, unchanged=unchanged,
+                             skipped_no_usd=skipped, rows=rows)
+
+
 @router.post("/r2/product")
 def upload_product_csv_to_r2_endpoint(request: UploadCsvToR2Request):
     """
@@ -1225,7 +1284,9 @@ def check_non_pass_purchase_amount(
             # 가격 정보 조회
             price_query = (
                 sess.query(Price)
-                .filter(and_(Price.product_id == receipt.product.id, Price.price > 0))
+                # V8 VX 가격 행은 금액(달러) 합산에서 뺀다 — VX 정수가 달러로 더해지면 지출 판정이 부풀려진다.
+                #   VX 결제 영수증도 같은 상품의 USD 행으로 환산돼 더해진다(가격표 VX = USD×100).
+                .filter(and_(Price.product_id == receipt.product.id, Price.price > 0, Price.currency != "VX"))
                 .first()
             )
 
@@ -1320,7 +1381,9 @@ def check_non_pass_purchase_count(
             # 가격 정보 조회
             price_query = (
                 sess.query(Price)
-                .filter(and_(Price.product_id == receipt.product.id, Price.price > 0))
+                # V8 VX 가격 행은 금액(달러) 합산에서 뺀다 — VX 정수가 달러로 더해지면 지출 판정이 부풀려진다.
+                #   VX 결제 영수증도 같은 상품의 USD 행으로 환산돼 더해진다(가격표 VX = USD×100).
+                .filter(and_(Price.product_id == receipt.product.id, Price.price > 0, Price.currency != "VX"))
                 .first()
             )
 

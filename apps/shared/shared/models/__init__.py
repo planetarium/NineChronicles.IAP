@@ -8,4 +8,5 @@ __all__ = [
     "product_voucher_grant",
     "grant_outbox",
     "user",
+    "v8",
 ]

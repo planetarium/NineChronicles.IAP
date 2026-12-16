@@ -56,8 +56,9 @@ engine = create_engine(
 #   ONESTORE 에는 샌드박스 짝(_TEST)이 없다 — 영수증으로 환경을 구분할 수 없어 만들지
 #   않았고(enums.py), 대신 검증기가 배포별 호스트를 쓴다. 샌드박스 구매는 상용 호스트에
 #   기록이 없어 검증 단계에서 INVALID 로 걸러지므로 여기까지 오지 않는다.
-_PROD_STORES = {Store.APPLE, Store.GOOGLE, Store.WEB, Store.ONESTORE}
-_TEST_STORES = {Store.APPLE_TEST, Store.GOOGLE_TEST, Store.WEB_TEST}
+#   V8(VX, Verse8 안 9c 웹 게임의 모바일 상점) 도 실 결제 — 원작 모바일 상점 결제처럼 바우처를 준다. 플랫폼은 웹이라 WEB 과 같은 PC.
+_PROD_STORES = {Store.APPLE, Store.GOOGLE, Store.WEB, Store.ONESTORE, Store.V8}
+_TEST_STORES = {Store.APPLE_TEST, Store.GOOGLE_TEST, Store.WEB_TEST, Store.V8_TEST}
 _MOBILE_STORES = {
     Store.APPLE,
     Store.APPLE_TEST,
@@ -65,7 +66,7 @@ _MOBILE_STORES = {
     Store.GOOGLE_TEST,
     Store.ONESTORE,
 }
-_PC_STORES = {Store.WEB, Store.WEB_TEST}
+_PC_STORES = {Store.WEB, Store.WEB_TEST, Store.V8, Store.V8_TEST}
 
 HTTP_TIMEOUT = 10
 ENROLL_BATCH = 500
