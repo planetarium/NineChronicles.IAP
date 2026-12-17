@@ -71,6 +71,7 @@ Nine Chronicles 인앱결제(IAP) 백엔드. 스토어 영수증을 검증하고
 - `GET /api/admin/user-receipts/non-pass-amount`
 - `GET /api/admin/stats/product-sales?year=YYYY&month=MM` — **월간 토큰 판매량 집계** (UTC 기준, mainnet 행성만). 응답: `{ planets: { odin: [TokenSales], heimdall: [...] } }`. 최근에 추가됨 (PR #466)
 - `POST /api/admin/r2/product` · `POST /api/admin/s3/product` — 상품 이미지 업로드
+- `POST /api/admin/r2/images` · `POST /api/admin/s3/images` — 상품 이미지 일괄 업로드. 투명한 부분이 없는 PNG 는 올릴 때 JPG 로 압축한다(이름은 `.png` 그대로, [image.py](apps/api/app/utils/image.py))
 
 ### 기타
 - `GET /api/balance/{planet}` — IAP Garage(지급용 지갑) 재고 (GraphQL 조회)
