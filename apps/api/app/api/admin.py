@@ -73,6 +73,7 @@ from app.grant_guard import (
 )
 from app.utils import verify_token
 from app.utils.apple import get_tx_ids
+from app.utils.image import compress_image
 from app.utils.import_utils import (
     import_category_products_from_csv,
     import_fungible_assets_from_csv,
@@ -825,7 +826,7 @@ async def upload_multiple_images_to_r2(files: List[UploadFile] = File(...)):
                 with tempfile.NamedTemporaryFile(
                     delete=False, suffix=".png"
                 ) as temp_file:
-                    temp_file.write(content)
+                    temp_file.write(compress_image(content))
                     temp_path = temp_file.name
 
                 try:
@@ -923,7 +924,7 @@ async def upload_multiple_images_to_s3(files: List[UploadFile] = File(...)):
                 with tempfile.NamedTemporaryFile(
                     delete=False, suffix=".png"
                 ) as temp_file:
-                    temp_file.write(content)
+                    temp_file.write(compress_image(content))
                     temp_path = temp_file.name
 
                 try:
