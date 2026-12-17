@@ -48,8 +48,10 @@ def test_transparent_png_is_unchanged():
 
 
 def test_palette_png_with_transparency_is_unchanged():
-    image = _open(_image("P"))
-    data = _image("P", transparency=image.getpixel((0, 0)))
+    image = Image.effect_noise((320, 160), 40).convert("P")
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG", transparency=image.getpixel((0, 0)))
+    data = buffer.getvalue()
     assert _open(data).convert("RGBA").getchannel("A").getextrema()[0] == 0
 
     assert compress_image(data) == data
