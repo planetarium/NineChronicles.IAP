@@ -113,6 +113,37 @@ def test_other_files_are_unchanged(data):
     assert compress_image(data) == data
 
 
+def test_only_the_png_decoder_is_used(monkeypatch):
+    data = _image()
+    formats = []
+    real_open = Image.open
+
+    def spy(fp, *args, **kwargs):
+        formats.append(kwargs.get("formats"))
+        return real_open(fp, *args, **kwargs)
+
+    monkeypatch.setattr(image_util.Image, "open", spy)
+    compress_image(data)
+
+    assert formats == [["PNG"]]
+
+
+def test_non_png_file_is_not_logged_as_a_failure(monkeypatch):
+    class Recorder:
+        def __init__(self):
+            self.warnings = []
+
+        def warning(self, *args, **kwargs):
+            self.warnings.append((args, kwargs))
+
+    recorder = Recorder()
+    monkeypatch.setattr(image_util, "logger", recorder)
+    data = _image(fmt="JPEG", quality=100)
+
+    assert compress_image(data) == data
+    assert recorder.warnings == []
+
+
 def test_16bit_grayscale_is_unchanged():
     buffer = io.BytesIO()
     Image.effect_noise((320, 160), 40).convert("I;16").save(buffer, "PNG")

@@ -1,7 +1,7 @@
 import io
 
 import structlog
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 logger = structlog.get_logger(__name__)
 
@@ -18,8 +18,9 @@ def compress_image(data: bytes) -> bytes:
     만들고, 이미지 형식은 이름이 아니라 내용으로 판별한다.
     """
     try:
-        with Image.open(io.BytesIO(data)) as image:
-            if image.format != "PNG" or image.width * image.height > MAX_PIXELS:
+        # PNG 해석기만 쓴다. 다른 형식의 파일은 열지 않는다.
+        with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+            if image.width * image.height > MAX_PIXELS:
                 return data
             # 16비트 흑백(I;16)은 8비트로 바꿀 때 밝기가 깨진다.
             if image.mode.startswith("I"):
@@ -36,6 +37,9 @@ def compress_image(data: bytes) -> bytes:
         rgba.convert("RGB").save(
             buffer, "JPEG", quality=JPEG_QUALITY, subsampling=0, optimize=True
         )
+    except UnidentifiedImageError:
+        # PNG 가 아닌 파일(JPG 등)은 압축 대상이 아니다. 실패가 아니므로 경고를 남기지 않는다.
+        return data
     except Exception as e:
         # 압축은 부가 기능이라, 실패해도 업로드는 원본으로 계속한다.
         logger.warning("Failed to compress image. Use the original.", error=str(e))
