@@ -57,6 +57,7 @@ from sqlalchemy import desc, func, or_, select, text
 from sqlalchemy.orm import joinedload, with_loader_criteria
 from starlette.responses import JSONResponse
 
+from app import v8_env
 from app.celery import send_to_worker
 from app.config import config
 from app.dependencies import session
@@ -950,9 +951,13 @@ def _request_product(
             raise ValueError("V8 (VX) payments are accepted only through /api/v8/webhook")
         if receipt_data.store != config.v8_store:
             raise ValueError(f"V8 store must be {config.v8_store.name} on this deployment")
-        if not any(k.lower() == v8.verse_id.lower() for k in config.v8_verses):
+        v8_env_name, v8_raw_verse = v8_env.split_scope(v8.verse_id)
+        v8_environment = v8_env.env_of(v8.verse_id)
+        if v8_environment is None or not any(k.lower() == v8_raw_verse.lower() for k in v8_environment.verses):
             raise ValueError(f"V8 verse not allowed: {v8.verse_id}")
-        if order_id != f"v8:{v8.verse_id}:{v8.sale_id}":
+        if v8_env.split_scope(v8.sale_id)[0] != v8_env_name:
+            raise ValueError(f"V8 sale {v8.sale_id} is not from the environment of verse {v8.verse_id}")
+        if order_id != v8_env.receipt_order_id(v8.verse_id, v8.sale_id):
             raise ValueError("V8 order_id must be v8:<verseId>:<saleId>")
         sess.info[V8_DELIVERY_SESSION_KEY] = v8
     prev_receipt = sess.scalar(
@@ -1394,7 +1399,7 @@ def _request_product(
             account=v8_account,
             sku=product.google_sku,
             expected_amount_vx=int(v8.expected_amount_vx),
-            allowed_stages=config.v8_allowed_stages,
+            allowed_stages=v8_environment.allowed_stages,
         )
         if success:
             purchase = V8PurchaseSchema(

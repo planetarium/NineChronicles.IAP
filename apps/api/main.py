@@ -12,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse
 from starlette.status import HTTP_400_BAD_REQUEST, HTTP_500_INTERNAL_SERVER_ERROR
 
-from app import api
+from app import api, v8_env
 from app.config import config
 from app.exceptions import ReceiptNotFoundException
 from shared.consts import PROD_STAGES
@@ -55,6 +55,7 @@ async def startup():
     warn_if_sandbox_host_on_prod(
         config.onestore_sandbox_host, config.stage in PROD_STAGES, logger
     )
+    v8_env.log_develop_status(logger)
 
 
 @app.middleware("http")
@@ -146,12 +147,13 @@ def favicon():
 
 
 # V8(Verse8) 게임 iframe 출처 CORS — 설정한 정확한 출처만(기본 비어 있음 = 미들웨어 없음, 기존과 같음)
-if config.v8_cors_origins:
+_v8_origins = v8_env.cors_origins()
+if _v8_origins:
     from fastapi.middleware.cors import CORSMiddleware
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=config.v8_cors_origins,
+        allow_origins=_v8_origins,
         allow_methods=["GET", "POST", "OPTIONS"],
         # authorization: /api/v8/intent 의 요청자 증명(ES256K 유저 토큰 — app/requester_auth.py)
         allow_headers=["content-type", "x-v8-auth", "x-iap-packagename", "authorization"],

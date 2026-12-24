@@ -117,6 +117,17 @@ class Settings(BaseSettings):
     #: 게임(iframe) 출처 — /api/v8/* 와 게임이 읽는 경로의 CORS. 정확한 출처만(예 https://<verseId>.verse8.games)
     v8_cors_origins: list[str] = []
 
+    # 추가 V8 환경 develop(app/v8_env.py) — 선택. 서명자를 뺀 다섯이 모두 있어야 켜지고, 메인넷 단계에서는 설정이 있어도 꺼진다.
+    #   비우면 위 설정만 쓰는 예전 동작 그대로. PREVIEW 판매만 받는다(설정으로 못 바꾼다).
+    v8_develop_verses: dict[str, list[str]] = {}
+    v8_develop_webhook_secret: Optional[str] = None
+    v8_develop_api_base: Optional[str] = None
+    v8_develop_owner_token: Optional[str] = None
+    #: develop 게임(iframe) 출처 — 주문이 어느 환경 것인지 이것으로 정한다. CORS 에도 더해진다.
+    v8_develop_game_origins: list[str] = []
+    #: 비우면 v8_game_token_signer 와 같다(2026-12-24 실측: develop 토큰도 운영 서명자).
+    v8_develop_game_token_signer: Optional[str] = None
+
     @property
     def v8_store(self):
         """V8 영수증 store — 메인넷 V8, 그 밖 V8_TEST(WEB/WEB_TEST 와 같은 배포 단위 구분)."""

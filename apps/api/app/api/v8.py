@@ -63,6 +63,20 @@ from app.dependencies import session
 from app.requester_auth import check_requester
 from app.utils import get_purchase_count, verify_token
 from app.v8_client import get_v8_sales_client
+from app.v8_env import (
+    DEFAULT,
+    UnknownOrigin,
+    V8Env,
+    V8EnvUnavailable,
+    active_envs,
+    env_for_origin,
+    env_of,
+    owner_token_expires_at,
+    receipt_order_id,
+    same_env_clause,
+    scope_like,
+    split_scope,
+)
 
 router = APIRouter(prefix="/v8", tags=["V8"])
 logger = structlog.get_logger(__name__)
@@ -79,18 +93,22 @@ def _error(status: int, code: str, message: str, **extra) -> HTTPException:
     return HTTPException(status_code=status, detail={"code": code, "message": message, **extra})
 
 
-def _credential(token: Optional[str]):
+def _request_env(origin: Optional[str]) -> V8Env:
+    """게임 요청이 어느 V8 환경에서 왔나(app/v8_env.py). 추가 환경이 없으면 늘 기본."""
     try:
-        return verify_game_token(token or "", config.v8_game_token_signer, config.v8_verses.keys())
+        return env_for_origin(origin)
+    except V8EnvUnavailable:
+        raise _error(503, "DISABLED", "V8 payment is not configured for this environment")
+    except UnknownOrigin as e:
+        logger.warning(f"[V8_ENV] unknown request origin :: {str(e)[:200]!r}")
+        raise _error(403, "ORIGIN_NOT_ALLOWED", "cannot tell the V8 environment from the request origin")
+
+
+def _credential(token: Optional[str], env: V8Env):
+    try:
+        return verify_game_token(token or "", env.game_token_signer, env.verses.keys())
     except V8AuthError as e:
         raise _error(401, "UNAUTHORIZED", str(e))
-
-
-def _allowed_planets(verse: str) -> list[str]:
-    for k, v in config.v8_verses.items():
-        if k.lower() == verse.lower():
-            return [p.lower() for p in v]
-    return []
 
 
 def _now() -> datetime:
@@ -240,6 +258,7 @@ def create_intent(
     body: V8IntentRequest,
     x_v8_auth: Annotated[Optional[str], Header()] = None,
     authorization: Annotated[Optional[str], Header()] = None,
+    origin: Annotated[Optional[str], Header()] = None,
     sess=Depends(session),
     # FastAPI 는 타입이 `Request` 인 것으로 주입한다(purchase.free_product 와 같은 주의).
     request: Request = None,
@@ -250,11 +269,13 @@ def create_intent(
     app/requester_auth.py). 무료·마일리지 상품은 요청자 증명을 **설정과 무관하게 늘 강제**한다(2026-12-07 남의 agent
     마일리지 탈취와 같은 구조 — 이 경로는 새 웹 클라이언트만 써서 유예가 필요 없다). 유료는 결제자가 V8 계정이라
     `require_requester_auth_for_purchase` 설정을 따른다(기본 꺼짐 — 로그만). 아바타 유도 관계·노드 소유는 모두 강제."""
-    cred = _credential(x_v8_auth)
+    env = _request_env(origin)
+    cred = _credential(x_v8_auth, env)
+    verse_id = env.scope(cred.verse)
     if not config.v8_payment_enabled:
         raise _error(503, "DISABLED", "V8 payment is disabled")
     planet = body.planetId.lower()
-    if planet not in _allowed_planets(cred.verse):
+    if planet not in env.allowed_planets(cred.verse):
         raise _error(400, "PLANET_NOT_ALLOWED", f"planet {body.planetId} is not allowed for this verse")
     try:
         agent = format_addr(body.agentAddress).lower()
@@ -302,7 +323,7 @@ def create_intent(
             )
         except ValueError as e:
             raise _error(400, "REJECTED", str(e))
-        order = V8Order(verse_id=cred.verse, v8_account=cred.account, product_id=product.id, sku=product.google_sku,
+        order = V8Order(verse_id=verse_id, v8_account=cred.account, product_id=product.id, sku=product.google_sku,
                         agent_addr=agent, avatar_addr=avatar, planet_id=planet, price_vx=None,
                         status=V8OrderStatus.DELIVERED, expires_at=now, receipt_id=receipt.id)
         sess.add(order)
@@ -316,7 +337,7 @@ def create_intent(
     if product.required_level and _avatar_level(sess, planet, agent, avatar) < product.required_level:
         raise _error(400, "LEVEL", f"required level {product.required_level}")
 
-    # 같은 (V8 계정, 상품) 대기 주문 1개 — 동시 요청은 같은 키로 직렬화한다
+    # 같은 (V8 계정, 상품) 대기 주문 1개(환경별) — 동시 요청은 같은 키로 직렬화한다
     sess.execute(text("SET LOCAL lock_timeout = '10s'"))
     sess.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": f"v8order:{cred.account}:{product.google_sku}"})
     pending = sess.scalars(
@@ -324,6 +345,7 @@ def create_intent(
             V8Order.v8_account == cred.account,
             V8Order.sku == product.google_sku,
             V8Order.status == V8OrderStatus.PENDING,
+            same_env_clause(V8Order.verse_id, env.name),
         ).order_by(V8Order.created_at)
     ).all()
     for o in pending:
@@ -334,7 +356,7 @@ def create_intent(
         o.status = V8OrderStatus.CANCELED
         o.msg = "superseded by a new order"
 
-    # 구매 한도: 영수증(구매 이력) + 결제 중인 주문(PAID). 기준은 지급(purchase._request_product)·기존 스토어와 같다 —
+    # 구매 한도: 영수증(구매 이력) + 결제 중인 주문(PAID). 9c 에이전트·아바타의 한도라 V8 환경을 가리지 않고 센다. 기준은 지급(purchase._request_product)·기존 스토어와 같다 —
     #   시즌패스는 account_limit 만 아바타 기준(use_avatar=True, 하루·주간은 안 봄), 그 밖은 하루·주간·누적 모두 에이전트 기준.
     by_avatar = is_season_pass_product(product)
     owner = (V8Order.avatar_addr == avatar) if by_avatar else (V8Order.agent_addr == agent)
@@ -357,7 +379,7 @@ def create_intent(
             raise _error(400, "LIMIT", f"{kind} purchase limit reached ({used + in_flight}/{limit})")
     _check_fixed_pass_season(sess, product, planet, avatar, in_flight)
 
-    order = V8Order(verse_id=cred.verse, v8_account=cred.account, product_id=product.id, sku=product.google_sku,
+    order = V8Order(verse_id=verse_id, v8_account=cred.account, product_id=product.id, sku=product.google_sku,
                     agent_addr=agent, avatar_addr=avatar, planet_id=planet, price_vx=price_vx,
                     status=V8OrderStatus.PENDING, expires_at=now + timedelta(seconds=config.v8_order_match_seconds))
     sess.add(order)
@@ -397,17 +419,19 @@ def _check_fixed_pass_season(sess, product: Product, planet: str, avatar: str, i
         raise _error(400, "LIMIT", f"season pass already purchased this season ({granted + in_flight}/{FIXED_PASS_LIMIT_PER_SEASON})")
 
 
-def _owned_order(sess, order_id: UUID, account: str) -> V8Order:
+def _owned_order(sess, order_id: UUID, account: str, env: V8Env) -> V8Order:
     order = sess.scalar(select(V8Order).where(V8Order.uuid == order_id))
-    if not order or order.v8_account != account:
+    if not order or order.v8_account != account or split_scope(order.verse_id)[0] != env.name:
         raise _error(404, "NOT_FOUND", "order not found")
     return order
 
 
 @router.get("/orders/{order_id}", response_model=V8OrderSchema)
-def get_order(order_id: UUID, x_v8_auth: Annotated[Optional[str], Header()] = None, sess=Depends(session)):
-    cred = _credential(x_v8_auth)
-    order = _owned_order(sess, order_id, cred.account)
+def get_order(order_id: UUID, x_v8_auth: Annotated[Optional[str], Header()] = None,
+              origin: Annotated[Optional[str], Header()] = None, sess=Depends(session)):
+    env = _request_env(origin)
+    cred = _credential(x_v8_auth, env)
+    order = _owned_order(sess, order_id, cred.account, env)
     if order.status == V8OrderStatus.PENDING and _aware(order.expires_at) < _now():
         order.status = V8OrderStatus.EXPIRED
         sess.commit()
@@ -415,10 +439,12 @@ def get_order(order_id: UUID, x_v8_auth: Annotated[Optional[str], Header()] = No
 
 
 @router.post("/orders/{order_id}/cancel", response_model=V8OrderSchema)
-def cancel_order(order_id: UUID, x_v8_auth: Annotated[Optional[str], Header()] = None, sess=Depends(session)):
+def cancel_order(order_id: UUID, x_v8_auth: Annotated[Optional[str], Header()] = None,
+                 origin: Annotated[Optional[str], Header()] = None, sess=Depends(session)):
     """결제 창을 그냥 닫았을 때(원작 사용자 취소). PENDING 만 취소된다 — 이미 결제 알림이 붙었으면 그대로."""
-    cred = _credential(x_v8_auth)
-    order = _owned_order(sess, order_id, cred.account)
+    env = _request_env(origin)
+    cred = _credential(x_v8_auth, env)
+    order = _owned_order(sess, order_id, cred.account, env)
     if order.status == V8OrderStatus.PENDING:
         order.status = V8OrderStatus.CANCELED
         order.msg = "canceled by player"
@@ -446,11 +472,11 @@ def _used_sale_ids(sess, verse_id: str, candidate_ids: list[str]) -> set[str]:
         return set()
     used = {s for (s,) in sess.execute(select(V8Order.sale_id).where(V8Order.sale_id.in_(ids))).all()}
     used |= {s for (s,) in sess.execute(select(V8Event.sale_id).where(V8Event.sale_id.in_(ids))).all()}
-    keys = [f"v8:{verse_id}:{i}" for i in ids]
+    keys = {receipt_order_id(verse_id, i): i for i in ids}
     for (oid,) in sess.execute(
         select(Receipt.order_id).where(Receipt.store.in_((Store.V8, Store.V8_TEST)), Receipt.order_id.in_(keys))
     ).all():
-        used.add(oid.rsplit(":", 1)[-1])
+        used.add(keys[oid])
     return used
 
 
@@ -460,7 +486,7 @@ def _sale_refunded(verse_id: str, sale_id: str, sales: Optional[list] = None) ->
     sale = next((x for x in (sales or []) if str(x.get("id")) == str(sale_id)), None)
     if sale is None and sales is None:
         try:
-            sale = get_v8_sales_client().get_sale(verse_id, sale_id)
+            sale = get_v8_sales_client(verse_id).get_sale(verse_id, sale_id)
         except Exception as e:  # noqa: BLE001
             logger.error(f"[V8] get_sale failed :: {e}")
             return None
@@ -476,6 +502,7 @@ def _refund(sess, verse_id: str, sale_id: str, event_id: str, order_pk: Optional
     order = sess.get(V8Order, order_pk) if order_pk else None
     if order is not None and order.status == V8OrderStatus.REFUNDED:
         return "refunded"
+    client = get_v8_sales_client(verse_id)  # 환경이 꺼져 있으면 상태를 바꾸기 전에 예외(재처리가 다시 시도할 수 있게)
     if _sale_refunded(verse_id, sale_id, sales):
         if order is not None:
             order.status = V8OrderStatus.REFUNDED
@@ -486,7 +513,7 @@ def _refund(sess, verse_id: str, sale_id: str, event_id: str, order_pk: Optional
         order.status = V8OrderStatus.REFUND_REQUESTED
         order.msg = f"{reason} / refund requested"
     sess.commit()
-    ok, msg = get_v8_sales_client().refund_sale(verse_id, sale_id)
+    ok, msg = client.refund_sale(verse_id, sale_id)
     if not ok and _sale_refunded(verse_id, sale_id) is True:
         ok, msg = True, "already refunded"
     order = sess.get(V8Order, order_pk) if order_pk else None
@@ -537,7 +564,13 @@ def _client_reference(body: dict) -> Optional[str]:
 
 
 def _purchase_id(body: dict) -> Optional[str]:
-    """본문의 `purchaseId`(V8 판매 id = VxShopPurchase id). 양의 정수(또는 숫자 문자열)만, 아니면 None(예전 알림)."""
+    """본문의 `purchaseId`(V8 판매 id = VxShopPurchase id). 양의 정수(또는 숫자 문자열)만, 아니면 None(예전 알림).
+    돌려주는 값은 본문 verseId 와 같은 환경의 저장 값이다(app/v8_env.py)."""
+    raw = _raw_purchase_id(body)
+    return scope_like(str(body.get("verseId") or ""), raw) if raw else None
+
+
+def _raw_purchase_id(body: dict) -> Optional[str]:
     pid = body.get("purchaseId")
     if isinstance(pid, bool):
         return None
@@ -666,12 +699,15 @@ def _release_claim(sess, event_id: str, token: str) -> None:
 
 
 def handle_webhook(raw: bytes, headers: dict, sess) -> JSONResponse:
-    secret = config.v8_webhook_secret
-    if not secret:
+    envs = [e for e in active_envs() if e.webhook_secret]
+    if not envs:
         return JSONResponse(status_code=503, content={"result": "not_configured"})
     ts, sig, hdr_event = headers.get("x-v8-timestamp"), headers.get("x-v8-signature"), headers.get("x-v8-event-id")
-    if not verify_webhook_signature(secret, ts or "", sig or "", raw):
-        logger.error("[V8_WEBHOOK] bad signature")
+    # 환경은 어느 비밀로 서명이 맞는지로만 정한다 — 본문의 verse 는 두 환경이 같다
+    env = next((e for e in envs if verify_webhook_signature(e.webhook_secret, ts or "", sig or "", raw)), None)
+    if env is None:
+        # g2-sync 는 그 verse 의 외부 알림에 비밀이 없으면 서명 머리글을 아예 안 보낸다 — 비밀이 다른 것과 구분해 남긴다
+        logger.error("[V8_WEBHOOK] bad signature" + ("" if sig else " (no signature header)"))
         return JSONResponse(status_code=401, content={"result": "bad_signature"})
     try:
         ts_i = int(ts)
@@ -686,17 +722,25 @@ def handle_webhook(raw: bytes, headers: dict, sess) -> JSONResponse:
         return JSONResponse(status_code=400, content={"result": "bad_json"})
     if str(body.get("eventId") or "") != (hdr_event or "") or not hdr_event:
         return JSONResponse(status_code=400, content={"result": "event_id_mismatch"})
+    verse = str(body.get("verseId") or "")
+    if split_scope(verse)[0] != DEFAULT:  # 밖에서 온 본문이 저장 값 모양으로 환경을 고르지 못하게
+        logger.error(f"[V8_WEBHOOK] verse not allowed: {verse}")
+        return JSONResponse(status_code=400, content={"result": "verse_not_allowed"})
+    if env.name != DEFAULT:
+        body = {**body, "eventId": env.scope(str(body["eventId"])), "verseId": env.scope(verse)}
     return process_event(sess, body)
 
 
 def process_event(sess, body: dict) -> JSONResponse:
     """서명 확인을 마친 외부 전달 본문 하나를 처리한다. 운영 재처리(`/api/admin/v8/reprocess`)도 저장한 본문으로 이것을 부른다.
+    본문의 verseId·eventId 는 저장 값이다(추가 환경이면 `develop:…`) — 환경은 verseId 로 안다(app/v8_env.py).
     같은 이벤트를 몇 번 불러도 결과는 한 번만 일어난다(eventId·판매 id 멱등, 주문 상태로 이어 감)."""
     event_id = str(body.get("eventId") or "")
     if body.get("eventType") != EVENT_TYPE:
         return JSONResponse(status_code=200, content={"result": "ignored_event_type"})
     verse_id = str(body.get("verseId") or "")
-    if not _allowed_planets(verse_id):
+    env = env_of(verse_id)
+    if env is None or not env.allowed_planets(split_scope(verse_id)[1]):
         logger.error(f"[V8_WEBHOOK] verse not allowed: {verse_id}")
         return JSONResponse(status_code=400, content={"result": "verse_not_allowed"})
     account = str(body.get("account") or "").lower()
@@ -708,7 +752,7 @@ def process_event(sess, body: dict) -> JSONResponse:
         event_ts = datetime.fromtimestamp(int(body.get("timestamp")), tz=timezone.utc)
     except (TypeError, ValueError):
         event_ts = _now()
-    stage_ok = stage in {x.upper() for x in config.v8_allowed_stages}
+    stage_ok = stage in {x.upper() for x in env.allowed_stages}
     match_window = timedelta(seconds=config.v8_order_match_seconds)
 
     # ① 외부 호출(판매 조회)은 잠금·트랜잭션을 쥐기 전에 — 느린 V8 응답이 DB 커넥션·잠금을 붙잡지 않게. 결과는 끝까지 재사용.
@@ -723,9 +767,10 @@ def process_event(sess, body: dict) -> JSONResponse:
         known_sale = (prior.sale_id if prior is not None else None) or (prior_event.sale_id if prior_event is not None else None)
         sess.commit()  # 판매 조회(외부 왕복) 동안 커넥션·트랜잭션을 쥐지 않는다
         try:
-            sales = get_v8_sales_client().list_sales(verse_id, not_before)
+            client = get_v8_sales_client(verse_id)
+            sales = client.list_sales(verse_id, not_before)
             if known_sale and not any(str(x.get("id")) == known_sale for x in sales):
-                one = get_v8_sales_client().get_sale(verse_id, known_sale)
+                one = client.get_sale(verse_id, known_sale)
                 if one:
                     sales = sales + [one]
         except Exception as e:  # noqa: BLE001 — 일시 오류: V8 이 재시도
@@ -844,7 +889,7 @@ def process_event(sess, body: dict) -> JSONResponse:
     receipt_schema = ReceiptSchema(
         data={
             "Store": "V8Payment",
-            "orderId": f"v8:{verse_id}:{sale_id}",
+            "orderId": receipt_order_id(verse_id, sale_id),
             "productId": order.product_id,
             "saleId": sale_id,
             "verseId": verse_id,
@@ -1061,6 +1106,8 @@ def v8_health(stale_minutes: int = 15, limit: int = 50, reprocess_stale_minutes:
       항목이 올라가 팔린 것이다(사람이 V8 상점에서 직접 만든 항목 등). 웹훅이나 알림 미도착 스캔이 남긴 이벤트 행 중 운영자가
       아직 확인하지 않은 것(시간 창 없음). 판매를 확인해 V8 상점에서 그 항목을 끄고 구매자 처리를 정한 뒤
       `POST /non-iap-sales/{eventId}/ack` 로 내린다
+    - envs: 추가 V8 환경(develop)이 켜져 있을 때만 — 마지막 정기 재처리의 판매 조회 실패 여부와 소유자 토큰 만료 시각. 위 목록의
+      그 환경 것은 verse·판매·이벤트 id 가 `develop:` 으로 시작한다
     """
     cutoff = _stale(stale_minutes)
 
@@ -1102,12 +1149,16 @@ def v8_health(stale_minutes: int = 15, limit: int = 50, reprocess_stale_minutes:
                 "createdAt": e.created_at.isoformat() if e.created_at else None}
                for e in sess.scalars(select(V8Event).where(V8Event.result == NOT_IAP_SKU)
                                      .order_by(V8Event.created_at).limit(limit)).all()]
+    failed_envs = ((hb.payload or {}).get("failedEnvs") or []) if hb is not None else []
+    envs = {e.name: {"salesScanFailed": e.name in failed_envs, "ownerTokenExpiresAt": owner_token_expires_at(e)}
+            for e in active_envs() if e.name != DEFAULT}
     return {
         "ok": not (stuck or refund_failed or needs_review or ev_fail or ev_review or ev or elsewhere or non_iap
-                   or reprocess["stale"]),
+                   or reprocess["stale"] or any(e["salesScanFailed"] for e in envs.values())),
         "stuckOrders": stuck, "refundFailed": refund_failed, "refundFailedEvents": ev_fail,
         "needsReview": needs_review, "needsReviewEvents": ev_review, "unprocessedEvents": ev,
         "deliveredElsewhere": elsewhere, "nonIapSales": non_iap, "reprocess": reprocess,
+        **({"envs": envs} if envs else {}),
     }
 
 
@@ -1119,16 +1170,18 @@ HEARTBEAT_RESULT = "reprocess_heartbeat"
 
 def _v8_configured() -> bool:
     """V8 결제가 설정된 배포인가(웹훅 비밀 + verse). 결제 스위치(API_V8_PAYMENT_ENABLED)와 무관 — 스위치는 새 주문만 막는다."""
-    return bool(config.v8_webhook_secret and config.v8_verses)
+    return any(e.webhook_secret and e.verses for e in active_envs())
 
 
-def _record_heartbeat(sess, summary: dict, delivered_elsewhere: Optional[list] = None) -> None:
+def _record_heartbeat(sess, summary: dict, delivered_elsewhere: Optional[list] = None,
+                      failed_envs: Optional[list] = None) -> None:
     sess.rollback()
     hb = sess.scalar(select(V8Event).where(V8Event.event_id == HEARTBEAT_EVENT_ID))
     if hb is None:
         hb = V8Event(event_id=HEARTBEAT_EVENT_ID, verse_id="*", payload={}, result=HEARTBEAT_RESULT)
         sess.add(hb)
-    hb.payload = {"summary": summary, "deliveredElsewhere": delivered_elsewhere or []}
+    hb.payload = {"summary": summary, "deliveredElsewhere": delivered_elsewhere or [],
+                  **({"failedEnvs": failed_envs} if failed_envs else {})}
     hb.processed_at = _now()
     try:
         sess.commit()
@@ -1154,7 +1207,7 @@ HELD_REFUNDING = "held_refunding"  # 보류 결제 환불을 선점함(재처리
 DELIVERED_ELSEWHERE = "delivered_elsewhere"
 
 
-def _delivered_elsewhere(sess, sale: dict) -> Optional[str]:
+def _delivered_elsewhere(sess, verse: str, sale: dict) -> Optional[str]:
     """이 IAP 에 흔적이 없는 판매인데 V8 은 알림 전달에 성공(2xx)했다고 하는가 → 그 전달의 eventId(없으면 "") 또는 None.
 
     정상 구성(verse 하나에 IAP 하나)에선 나올 수 없는 조합이다: 우리 웹훅이 2xx 를 돌려줬다면 그 eventId 의 이벤트 행이 있다.
@@ -1174,7 +1227,7 @@ def _delivered_elsewhere(sess, sale: dict) -> Optional[str]:
         return None
     payload = d.get("requestPayload")
     eid = payload.get("eventId") if isinstance(payload, dict) else None
-    eid = eid if isinstance(eid, str) else ""
+    eid = scope_like(verse, eid) if isinstance(eid, str) and eid else ""
     if eid and sess.scalar(select(V8Event.id).where(V8Event.event_id == eid)) is not None:
         return None
     return eid
@@ -1217,7 +1270,7 @@ def _orphan_delivery_body(verse: str, sale: dict) -> dict:
         "eventId": f"{ORPHAN_DELIVER_EVENT_PREFIX}:{verse}:{sid}", "eventType": EVENT_TYPE, "verseId": verse,
         "account": sale_wallet(sale), "productId": sale_product(sale), "quantity": int(sale.get("quantity") or 1),
         "stage": (sale.get("stage") or "").upper(), "timestamp": int(created.timestamp()),
-        "purchaseId": sid, "clientReference": ref, "source": "reprocess_orphan",
+        "purchaseId": split_scope(sid)[1], "clientReference": ref, "source": "reprocess_orphan",
     }
 
 
@@ -1279,7 +1332,9 @@ def v8_reprocess(dry_run: bool = True, stale_minutes: int = 15, orphan_hours: in
                 else:
                     elsewhere = [{k: a.get(k) for k in ("verse", "saleId", "productId", "account", "deliveryEventId")}
                                  for a in out["actions"] if a["action"] == DELIVERED_ELSEWHERE]
-                    _record_heartbeat(sess, out["summary"], elsewhere)
+                    # 추가 환경의 판매 조회 실패(develop 토큰 만료 등)는 기본 환경의 성공 기록을 막지 않고 따로 남긴다(health `envs`)
+                    failed_envs = sorted({a["env"] for a in out["actions"] if a.get("env")})
+                    _record_heartbeat(sess, out["summary"], elsewhere, failed_envs)
             return out
         finally:
             conn.execute(text("SELECT pg_advisory_unlock(hashtext(:k))"), {"k": REPROCESS_LOCK_KEY})
@@ -1428,15 +1483,17 @@ def _reprocess(sess, dry_run: bool, stale_minutes: int, orphan_hours: int, sched
             actions.append(a)
     since = _now() - timedelta(hours=orphan_hours)
     grace = timedelta(seconds=config.v8_order_match_seconds + 600)
-    allowed = {x.upper() for x in config.v8_allowed_stages}
-    for verse in config.v8_verses.keys():
+    for env, verse in [(e, e.scope(v)) for e in active_envs() for v in e.verses]:
+        allowed = {x.upper() for x in env.allowed_stages}
+        # 추가 환경의 실패는 이름을 달리한다 — 위 정기 실행이 기본 환경의 성공 판정(`list_sales_failed`·`scan_sales`)과 섞지 않게
+        prefix, tag = (f"{env.name}_", {"env": env.name}) if env.name != DEFAULT else ("", {})
         sess.commit()  # 판매 조회 동안 트랜잭션을 쥐지 않는다
         try:
-            sales = get_v8_sales_client().list_sales(verse, since)
+            sales = get_v8_sales_client(verse).list_sales(verse, since)
         except Exception as ex:  # noqa: BLE001
-            actions.append({"action": "list_sales_failed", "verse": verse, "error": str(ex)})
+            actions.append({"action": f"{prefix}list_sales_failed", "verse": verse, "error": str(ex), **tag})
             continue
-        scan = {"action": "scan_sales", "verse": verse}
+        scan = {"action": f"{prefix}scan_sales", "verse": verse, **tag}
         used: set[str] = set()
         with _Guard(sess, scan):
             pool = [x for x in sales if sale_is_completed(x) and (sale_stage(x) or "") in allowed]
@@ -1493,7 +1550,7 @@ def _scan_orphan_sale(sess, verse: str, x: dict, sales: list, used: set, since: 
             logger.error(f"[V8_NOT_IAP_SKU] orphan scan :: verse={verse} sale={sid} sku={sku} account={account} :: "
                          "not an IAP product, not delivering or refunding")
         return
-    elsewhere = _delivered_elsewhere(sess, x)
+    elsewhere = _delivered_elsewhere(sess, verse, x)
     if elsewhere is not None:
         # 알림은 성공적으로 전달됐는데(2xx) 이 IAP 엔 기록이 없다 — 정상 구성(verse 하나에 IAP 하나)에선 나올 수 없다.
         # 다른 IAP 가 지급했을 수 있으니 지급도 환불도 하지 않고 보고만(health deliveredElsewhere)
