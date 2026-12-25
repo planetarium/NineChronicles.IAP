@@ -708,7 +708,7 @@ def process_event(sess, body: dict) -> JSONResponse:
         event_ts = datetime.fromtimestamp(int(body.get("timestamp")), tz=timezone.utc)
     except (TypeError, ValueError):
         event_ts = _now()
-    stage_ok = stage in {x.upper() for x in config.v8_allowed_stages}
+    stage_ok = stage in config.v8_sale_stages  # 메인넷은 설정과 무관하게 PROD 만
     match_window = timedelta(seconds=config.v8_order_match_seconds)
 
     # ① 외부 호출(판매 조회)은 잠금·트랜잭션을 쥐기 전에 — 느린 V8 응답이 DB 커넥션·잠금을 붙잡지 않게. 결과는 끝까지 재사용.
@@ -1428,7 +1428,7 @@ def _reprocess(sess, dry_run: bool, stale_minutes: int, orphan_hours: int, sched
             actions.append(a)
     since = _now() - timedelta(hours=orphan_hours)
     grace = timedelta(seconds=config.v8_order_match_seconds + 600)
-    allowed = {x.upper() for x in config.v8_allowed_stages}
+    allowed = config.v8_sale_stages
     for verse in config.v8_verses.keys():
         sess.commit()  # 판매 조회 동안 트랜잭션을 쥐지 않는다
         try:

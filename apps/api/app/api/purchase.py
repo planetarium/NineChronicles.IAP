@@ -1406,7 +1406,8 @@ def _request_product(
             account=v8_account,
             sku=product.google_sku,
             expected_amount_vx=int(v8.expected_amount_vx),
-            allowed_stages=config.v8_allowed_stages,
+            allowed_stages=config.v8_sale_stages,
+            mainnet=config.stage in PROD_STAGES,
         )
         if success:
             purchase = V8PurchaseSchema(

@@ -110,6 +110,7 @@ class Settings(BaseSettings):
     v8_api_base: str = "https://v8-meme-api.verse8.io"
     v8_owner_token: Optional[str] = None
     #: 받아들이는 판매 스테이지. 메인넷 = PROD 만, 인터널 = PROD·PREVIEW(VX 차감 없는 시험).
+    #: 메인넷(PROD_STAGES)은 여기에 PREVIEW 가 있어도 무시한다 — 읽을 때는 `v8_sale_stages` 로.
     v8_allowed_stages: list[str] = ["PROD"]
     #: 주문 대기(같은 V8 계정·상품 1개) / 결제 알림 대조 마감
     v8_order_pending_seconds: int = 300
@@ -125,6 +126,16 @@ class Settings(BaseSettings):
         from shared.consts import PROD_STAGES
 
         return Store.V8 if self.stage in PROD_STAGES else Store.V8_TEST
+
+    @property
+    def v8_sale_stages(self) -> set[str]:
+        """실제로 받아들이는 판매 스테이지(대문자). 메인넷(PROD_STAGES)은 `v8_allowed_stages` 와 무관하게 PROD 만 —
+        설정 실수로 PREVIEW(VX 차감 없는 시험 판매)가 지급되지 않게(Stripe `livemode` 고정과 같은 자리).
+        웹훅·재처리·지급 검증이 모두 이 값을 쓴다. 지급 검증(validate_v8_sale)은 mainnet 인자로 한 번 더 막는다."""
+        from shared.consts import PROD_STAGES
+
+        allowed = {x.upper() for x in self.v8_allowed_stages}
+        return allowed & {"PROD"} if self.stage in PROD_STAGES else allowed
 
     # 요청자 증명 강제 여부(app/requester_auth.py). **기본은 꺼짐** — 꺼져 있으면 토큰을 검증해
     #   로그만 남기고 거절하지 않는다(클라이언트가 토큰을 붙이기 전까지 기존 동작 그대로).

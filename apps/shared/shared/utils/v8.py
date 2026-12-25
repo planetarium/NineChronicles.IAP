@@ -17,6 +17,7 @@ import json
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Iterable, Optional, Protocol
 
 import requests
@@ -274,8 +275,12 @@ def validate_v8_sale(
     sku: str,
     expected_amount_vx: int,
     allowed_stages: Iterable[str],
+    mainnet: bool,
 ) -> tuple[bool, str]:
-    """`validate_web` 의 자리: 결제 상대(V8)가 확인해 준 판매가 이 주문의 결제가 맞는가(완료·상품·금액·구매자·스테이지·수량)."""
+    """`validate_web` 의 자리: 결제 상대(V8)가 확인해 준 판매가 이 주문의 결제가 맞는가(완료·상품·금액·구매자·스테이지·수량).
+
+    `mainnet`(config.stage in PROD_STAGES)이면 `allowed_stages` 와 무관하게 PROD 판매만 — PREVIEW 는 VX 가 차감되지 않는
+    시험 판매라 설정 실수로 지급되면 안 된다(Stripe `livemode` 고정과 같은 자리). 기본값 없이 호출자가 정하게 한다."""
     if not sale:
         return False, "V8 sale not found"
     if not sale_is_completed(sale):
@@ -288,18 +293,33 @@ def validate_v8_sale(
     if qty != 1:
         return False, f"Quantity must be 1, got {qty}"
     unit = sale.get("unitPrice")
-    try:
-        unit_i = int(round(float(unit)))
-    except (TypeError, ValueError):
+    unit_i = _integral_vx(unit)
+    if unit_i is None:
+        # 반올림하지 않는다 — 298.6 이 299 로 통과하면 덜 낸 결제가 지급된다
         return False, f"Invalid unitPrice: {unit}"
     if unit_i != int(expected_amount_vx):
         return False, f"Amount mismatch: expected {expected_amount_vx} VX, got {unit_i} VX"
     stage = sale_stage(sale)
     if stage is None:
         return False, "Sale has no stage"
+    if mainnet and stage != "PROD":
+        return False, f"Stage {stage} not allowed on mainnet"
     if stage not in {s.upper() for s in allowed_stages}:
         return False, f"Stage {stage} not allowed"
     return True, ""
+
+
+def _integral_vx(value) -> Optional[int]:
+    """VX 단가가 정수 값이면 int, 아니면 None. 299·299.0·"299" 는 받고 298.6·"299.5"·True·NaN 은 거절(반올림 없음)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        d = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not d.is_finite() or d != d.to_integral_value():
+        return None
+    return int(d)
 
 
 def vx_price_from_usd(usd: float) -> int:

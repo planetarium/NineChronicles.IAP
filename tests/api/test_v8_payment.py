@@ -313,14 +313,49 @@ class TestUnits:
         f = FakeSales()
         f.add("sku", 299)
         s = f.sales[0]
-        assert validate_v8_sale(s, account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"]) == (True, "")
-        assert not validate_v8_sale(s, account=PLAYER.address, sku="sku", expected_amount_vx=300, allowed_stages=["PROD"])[0]
-        assert not validate_v8_sale(s, account=PLAYER.address, sku="x", expected_amount_vx=299, allowed_stages=["PROD"])[0]
-        assert not validate_v8_sale(s, account=AGENT, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"])[0]
-        assert not validate_v8_sale(dict(s, stage="PREVIEW"), account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"])[0]
-        assert not validate_v8_sale(dict(s, refundedAt="2026-01-01T00:00:00Z"), account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"])[0]
-        assert not validate_v8_sale(dict(s, quantity=2), account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"])[0]
-        assert not validate_v8_sale(dict(s, stage=None), account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"])[0]
+        assert validate_v8_sale(s, account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"], mainnet=False) == (True, "")
+        assert not validate_v8_sale(s, account=PLAYER.address, sku="sku", expected_amount_vx=300, allowed_stages=["PROD"], mainnet=False)[0]
+        assert not validate_v8_sale(s, account=PLAYER.address, sku="x", expected_amount_vx=299, allowed_stages=["PROD"], mainnet=False)[0]
+        assert not validate_v8_sale(s, account=AGENT, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"], mainnet=False)[0]
+        assert not validate_v8_sale(dict(s, stage="PREVIEW"), account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"], mainnet=False)[0]
+        assert not validate_v8_sale(dict(s, refundedAt="2026-01-01T00:00:00Z"), account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"], mainnet=False)[0]
+        assert not validate_v8_sale(dict(s, quantity=2), account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"], mainnet=False)[0]
+        assert not validate_v8_sale(dict(s, stage=None), account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"], mainnet=False)[0]
+
+    def test_validate_sale_mainnet_rejects_preview_whatever_config(self):
+        """메인넷(PROD_STAGES)은 설정에 PREVIEW 가 있어도 PREVIEW 판매를 거절한다(VX 차감 없는 시험 판매). 인터널은 지금과 같다."""
+        f = FakeSales()
+        f.add("sku", 299, stage="PREVIEW")
+        s = f.sales[0]
+        kw = dict(account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD", "PREVIEW"])
+        assert validate_v8_sale(s, mainnet=True, **kw) == (False, "Stage PREVIEW not allowed on mainnet")
+        assert validate_v8_sale(s, mainnet=False, **kw) == (True, "")
+        assert validate_v8_sale(dict(s, stage="PROD"), mainnet=True, **kw) == (True, "")
+
+    def test_validate_sale_unit_price_must_be_integral(self):
+        """단가가 정수가 아니면 반올림하지 않고 거절 — 298.6 이 299 로 통과하면 덜 낸 결제가 지급된다."""
+        f = FakeSales()
+        f.add("sku", 299)
+        s = f.sales[0]
+        kw = dict(account=PLAYER.address, sku="sku", expected_amount_vx=299, allowed_stages=["PROD"], mainnet=False)
+        for ok in (299, 299.0, "299", "299.00"):
+            assert validate_v8_sale(dict(s, unitPrice=ok), **kw) == (True, ""), ok
+        for bad in (298.6, 299.4, "299.5", "abc", None, True, float("nan"), float("inf")):
+            r = validate_v8_sale(dict(s, unitPrice=bad), **kw)
+            assert r[0] is False and r[1].startswith("Invalid unitPrice"), (bad, r)
+
+    def test_sale_stages_config(self, monkeypatch):
+        """config.v8_sale_stages — 메인넷이면 설정과 무관하게 PROD 만, 그 밖은 설정 그대로(대문자)."""
+        from app.config import config
+
+        monkeypatch.setattr(config, "v8_allowed_stages", ["prod", "PREVIEW"])
+        monkeypatch.setattr(config, "stage", "internal")
+        assert config.v8_sale_stages == {"PROD", "PREVIEW"}
+        for prod in ("mainnet", "production"):
+            monkeypatch.setattr(config, "stage", prod)
+            assert config.v8_sale_stages == {"PROD"}
+        monkeypatch.setattr(config, "v8_allowed_stages", ["PREVIEW"])
+        assert config.v8_sale_stages == set()
 
     def test_vx_price_rule(self):
         assert vx_price_from_usd(2.99) == 299
@@ -442,6 +477,22 @@ class TestV8Flow:
         monkeypatch.setattr(v8_config, "v8_allowed_stages", ["PROD", "PREVIEW"])  # 인터널 설정
         w, _ = webhook_request(client, sku=p.google_sku, stage="PREVIEW")
         assert w.json()["result"] == "delivered"
+
+    def test_preview_stage_ignored_on_mainnet_even_if_configured(self, client, db_session, fake_sales, v8_config, monkeypatch,
+                                                                 admin_headers):
+        """메인넷 stage + 설정에 PREVIEW 포함 → PREVIEW 알림은 지급 없이 무시, 재처리도 PREVIEW 판매를 건드리지 않는다."""
+        p = make_product(db_session)
+        intent(client, p)
+        monkeypatch.setattr(v8_config, "stage", "mainnet")
+        monkeypatch.setattr(v8_config, "v8_allowed_stages", ["PROD", "PREVIEW"])  # 설정 실수
+        fake_sales.add(p.google_sku, 299, stage="PREVIEW", created=datetime.now(timezone.utc) - timedelta(hours=1))
+        w, _ = webhook_request(client, sku=p.google_sku, stage="PREVIEW")
+        assert w.json()["result"] == "stage_ignored"
+        client.send_mock.assert_not_called()
+        assert fake_sales.list_calls == []  # 판매 조회조차 하지 않는다
+        dry = _reprocess(client, admin_headers, dry_run=True)
+        assert not [a for a in dry["actions"] if a.get("saleId")], dry
+        assert fake_sales.refunds == []
 
     def test_sale_not_visible_yet_then_retry(self, client, db_session, fake_sales):
         p = make_product(db_session)
@@ -2435,6 +2486,41 @@ class TestManualReprocessLock:
         db_session.expire_all()
         # 수동 실행은 정기 실행 성공 기록(heartbeat)을 쓰지 않는다
         assert db_session.scalar(select(V8Event.processed_at).where(V8Event.event_id == "v8:reprocess:heartbeat")) == hb_before
+
+
+class TestReprocessDedicatedConnection:
+    def test_engine_bound_session_takes_lock_on_its_own_connection(self, db_engine, v8_config, monkeypatch):
+        """운영처럼 세션이 Engine 에 묶여 있으면 advisory lock 을 전용 커넥션에서 잡고(세션 커넥션과 다름) 끝나면 풀고 닫는다."""
+        import app.api.v8 as v8mod
+        from sqlalchemy import text as sqltext
+        from sqlalchemy.orm import Session
+
+        seen = {}
+
+        def fake_reprocess(sess, dry_run, stale_minutes, orphan_hours, scheduled):
+            # 같은 백엔드면 advisory lock 은 재진입되어 True — False 면 다른(전용) 커넥션이 쥐고 있다
+            seen["session_can_lock"] = sess.execute(sqltext("SELECT pg_try_advisory_lock(hashtext(:k))"),
+                                                    {"k": v8mod.REPROCESS_LOCK_KEY}).scalar()
+            seen["checked_out"] = db_engine.pool.checkedout()
+            return {"dryRun": dry_run, "actions": [], "summary": {}}
+
+        monkeypatch.setattr(v8mod, "_reprocess", fake_reprocess)
+        base = db_engine.pool.checkedout()
+        sess = Session(bind=db_engine)
+        try:
+            assert isinstance(sess.get_bind(), type(db_engine))
+            out = v8mod.v8_reprocess(dry_run=False, stale_minutes=15, orphan_hours=24, scheduled=False, sess=sess)
+            assert out["actions"] == [] and "skipped" not in out
+            assert seen["session_can_lock"] is False
+            assert seen["checked_out"] == base + 2  # 세션 커넥션 + 전용 커넥션
+        finally:
+            sess.rollback()
+            sess.execute(sqltext("SELECT pg_advisory_unlock_all()"))  # 실패했을 때 세션 커넥션이 잠금을 쥔 채 풀로 돌아가지 않게
+            sess.close()
+        assert db_engine.pool.checkedout() == base  # 전용 커넥션은 닫혔다
+        with db_engine.connect() as c:  # 잠금도 풀렸다
+            assert c.execute(sqltext("SELECT pg_try_advisory_lock(hashtext(:k))"), {"k": v8mod.REPROCESS_LOCK_KEY}).scalar()
+            c.execute(sqltext("SELECT pg_advisory_unlock(hashtext(:k))"), {"k": v8mod.REPROCESS_LOCK_KEY})
 
 
 class TestNonIapSales:
