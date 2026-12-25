@@ -9,6 +9,9 @@ V8 외부 전달 본문에는 9c 아바타가 없다(g2-sync `externalTrigger.se
 대조하고, 판매는 V8 판매 조회로 재확인한다(`purchaseId` 가 있으면 그 판매만). 같은 판매가 두 번 쓰이지 않게
 `sale_id` 는 유일이고(주문·이벤트 둘 다), 영수증 쪽 `order_id`(= v8:<verse>:<saleId>)도 V8·V8_TEST 를 **합쳐** 유일하다
 (store 라벨만 바꿔 같은 판매로 두 번 받는 것을 DB 가 막는다).
+
+추가 V8 환경(develop, app/v8_env.py)의 행은 verse_id·sale_id·event_id 가 `develop:` 으로 시작한다 — 두 환경은 verse id 가 같고 판매
+번호가 겹칠 수 있어, 이 접두어로 유일 제약과 재처리·환불의 대상 환경이 갈린다. 기본 환경의 행은 V8 이 준 값 그대로다.
 """
 import uuid
 
