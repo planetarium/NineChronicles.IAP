@@ -28,6 +28,10 @@ engine = create_engine(
 )
 
 
+class _AlreadyCreated(Exception):
+    """잠금 뒤 다시 읽은 영수증에 이미 tx 가 있다(같은 uuid 동시 처리)."""
+
+
 def create_tx(sess: Session, account: Account, receipt: Receipt) -> bytes:
     if receipt.tx is not None:
         return bytes.fromhex(receipt.tx)
@@ -102,12 +106,16 @@ def create_tx(sess: Session, account: Account, receipt: Receipt) -> bytes:
         raise ValueError(error_msg)
 
     package_name = PackageName(receipt.package_name)
+    is_v8 = package_name == PackageName.NINE_CHRONICLES_V8
     memo = json.dumps(
         {
             "iap": {
                 "g_sku": product.google_sku,
+                # V8(VX) 결제는 앱스토어 결제가 아니다 — a_sku 대신 v_sku 로 결제 수단을 표시한다(클라 알림은 g_sku 로 상품을 찾는다)
                 "a_sku": (
-                    product.apple_sku_k
+                    None
+                    if is_v8
+                    else product.apple_sku_k
                     if package_name == PackageName.NINE_CHRONICLES_K
                     else product.apple_sku
                 ),
@@ -117,6 +125,7 @@ def create_tx(sess: Session, account: Account, receipt: Receipt) -> bytes:
                     if package_name == PackageName.NINE_CHRONICLES_WEB
                     else None
                 ),
+                **({"v_sku": product.google_sku} if is_v8 else {}),
             }
         }
     )
@@ -262,7 +271,9 @@ def handle(message: SendProductMessage):
                 return results
 
             # 노드가 정상이면 nonce 조회 및 트랜잭션 생성
-            receipt.tx_status = TxStatus.CREATED
+            #   (nonce 를 새로 고르는 경우 CREATED 표시는 잠금 뒤 다시 읽은 다음에 한다 — 미리 바꿔 두면 자동 flush 가 먼저 나간다)
+            if receipt.nonce is not None:
+                receipt.tx_status = TxStatus.CREATED
             if receipt.nonce is None:
                 # nonce_dict에 값이 있으면 사용, 없으면 노드에서 가져오기
                 # 노드에서 가져올 때 실패하면 해당 receipt는 처리하지 않음
@@ -284,12 +295,35 @@ def handle(message: SendProductMessage):
                     #   잠그지 않으면 "둘 다 같은 값을 골라 하나가 영구 스테이징 실패" 하는 창이
                     #   남는다(손해 보는 쪽이 결제면 유상 미지급). 잠금은 커밋 순서를 바꾸지 않는다.
                     lock_planet_nonce(sess, receipt.planet_id)
+                    # 같은 영수증 uuid 가 두 번 발행돼 두 처리기가 동시에 여기 오면(웹훅 재시도·재발행 등) 둘 다
+                    #   시작 때 읽은 "tx 없음"을 믿고 nonce N·N+1 로 grant_items tx 를 두 개 만든다. 잠금 뒤 행을
+                    #   잠그고 다시 읽어, 그사이 다른 처리기가 tx 를 만들었으면 그것을 재사용(스테이징만)하거나 끝낸다.
+                    sess.scalar(
+                        select(Receipt)
+                        .where(Receipt.id == receipt.id)
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                    if receipt.tx_id or receipt.tx is not None:
+                        raise _AlreadyCreated()
+                    receipt.tx_status = TxStatus.CREATED
                     receipt.nonce = pick_nonce(
                         node_nonce,
                         # DB stored nonce (receipt + grant_outbox) — 잠금 안에서 읽어야
                         #   방금 커밋된 다른 경로의 nonce 를 본다.
                         max_db_nonce(sess, planet_key),
                     )
+                except _AlreadyCreated:
+                    logger.warning(
+                        f"[SEND_PRODUCT_DUP] {receipt.uuid} already has tx (nonce {receipt.nonce}) "
+                        f"created by a concurrent handler — reusing, not creating another"
+                    )
+                    if receipt.tx_id:
+                        sess.commit()
+                        return results
+                    target_list.append((receipt, message.uuid))
+                    sess.commit()
+                    receipt = None
                 except (ValueError, Exception) as e:
                     # 노드에서 nonce를 가져오지 못함
                     error_msg = f"Failed to get nonce from node for planet {receipt.planet_id}, skipping receipt {receipt.uuid}: {str(e)}"
@@ -306,11 +340,12 @@ def handle(message: SendProductMessage):
                     results.append(result)
                     return results
 
-            receipt.tx = create_tx(sess, account, receipt).hex()
-            nonce_dict[as_bytes(receipt.planet_id)] = receipt.nonce + 1
-            target_list.append((receipt, message.uuid))
-            logger.info(f"{receipt.uuid}: Tx created with nonce: {receipt.nonce}")
-            sess.add(receipt)
+            if receipt is not None:
+                receipt.tx = create_tx(sess, account, receipt).hex()
+                nonce_dict[as_bytes(receipt.planet_id)] = receipt.nonce + 1
+                target_list.append((receipt, message.uuid))
+                logger.info(f"{receipt.uuid}: Tx created with nonce: {receipt.nonce}")
+                sess.add(receipt)
         sess.commit()
 
         # Stage created tx

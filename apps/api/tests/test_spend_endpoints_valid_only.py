@@ -130,7 +130,7 @@ def test_spend_endpoints_count_only_payment_stores(calls, endpoint, monkeypatch)
     kwargs = dict(agent_address=AGENT, avatar_address=None, year=2026, month=10, planet_id=None, sess=object())
     kwargs["amount_threshold" if "amount" in endpoint else "count_threshold"] = Decimal("1.9") if "amount" in endpoint else 1
     getattr(admin, endpoint)(**kwargs)
-    assert set(calls[0]["stores"]) == {Store.APPLE, Store.GOOGLE, Store.WEB, Store.ONESTORE}
+    assert set(calls[0]["stores"]) == {Store.APPLE, Store.GOOGLE, Store.WEB, Store.ONESTORE, Store.V8}  # V8(VX) = 실제 결제
 
 
 @pytest.mark.parametrize("endpoint", ["check_courage_pass_purchases", "check_courage_pass_count", "check_adventure_boss_pass_purchases"])

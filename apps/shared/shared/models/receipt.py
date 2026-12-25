@@ -24,9 +24,9 @@ MONTHLY_OWNERSHIP_STATUSES = (
 
 #: 지출(보상) 판정이 "결제"로 세는 스토어. 쿠폰(REDEEM)은 유료 SKU 로 매핑돼 VALID 로 들어오지만
 #:   돈을 낸 게 아니다 — 세면 쿠폰이 **환전 가능 포인트**가 된다. 테스트 스토어는 결제가 아니다.
-_PAYMENT_STORES = (Store.APPLE, Store.GOOGLE, Store.WEB, Store.ONESTORE)
+_PAYMENT_STORES = (Store.APPLE, Store.GOOGLE, Store.WEB, Store.ONESTORE, Store.V8)
 #: 비프로덕션은 테스트 스토어도 센다 — 인터널 QA 가 WEB_TEST/TEST 로 결제 미션을 시험한다.
-_TEST_STORES = (Store.TEST, Store.APPLE_TEST, Store.GOOGLE_TEST, Store.WEB_TEST)
+_TEST_STORES = (Store.TEST, Store.APPLE_TEST, Store.GOOGLE_TEST, Store.WEB_TEST, Store.V8_TEST)
 
 
 def spend_counted_stores(stage: Optional[str]) -> tuple:
@@ -208,7 +208,8 @@ class Receipt(AutoIdMixin, TimeStampMixin, Base):
 
         # 가격이 0보다 큰 상품만 필터링
         if only_paid_products:
-            query = query.join(cls.product).join(Price).filter(Price.price > 0)
+            # V8 VX 가격 행은 빼고 본다(행 수가 늘어 결과가 중복되지 않게, 기존 판정과 같게)
+            query = query.join(cls.product).join(Price).filter(Price.price > 0, Price.currency != "VX")
 
         query = query.order_by(cls.created_at.desc())
 
