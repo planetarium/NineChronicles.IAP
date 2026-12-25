@@ -126,8 +126,9 @@ def base_config(monkeypatch, servers):
     return config
 
 
-DEVELOP = {"v8_develop_verses": {VERSE: [PLANET]}, "v8_develop_webhook_secret": DEV_SECRET,
-           "v8_develop_owner_token": "develop-token", "v8_develop_game_origins": [DEV_ORIGIN]}
+# 차트가 넣는 모양 그대로 — verses·game_origins 는 JSON 문자열(해석은 app/v8_env.py 가 한다)
+DEVELOP = {"v8_develop_verses": json.dumps({VERSE: [PLANET]}), "v8_develop_webhook_secret": DEV_SECRET,
+           "v8_develop_owner_token": "develop-token", "v8_develop_game_origins": json.dumps([DEV_ORIGIN])}
 
 
 @pytest.fixture
@@ -484,7 +485,7 @@ class TestActivation:
         self._is_as_before(client, db_session, servers, admin_headers)
 
     @pytest.mark.parametrize("override", [
-        {"v8_develop_owner_token": None}, {"v8_develop_verses": {}}, {"v8_develop_api_base": ""},
+        {"v8_develop_owner_token": None}, {"v8_develop_verses": "{}"}, {"v8_develop_api_base": ""},
         {"v8_develop_webhook_secret": SECRET}, {"v8_develop_webhook_secret": ""}])
     def test_incomplete_or_ambiguous_settings_stay_off(self, client, db_session, both, monkeypatch, override):
         from app.v8_env import active_envs, develop_problem
@@ -505,16 +506,73 @@ class TestActivation:
         monkeypatch.setattr(both, "v8_develop_api_base", both.v8_api_base + "/")
         assert develop_env() is None
 
-    def test_settings_are_read_from_env(self, monkeypatch):
-        """차트가 넣는 이름·모양(JSON 문자열)으로 읽힌다."""
+    def test_settings_are_read_from_env(self, monkeypatch, base_config):
+        """차트가 넣는 이름·모양(JSON 문자열)으로 읽히고, develop 환경에서 해석된 값이 된다."""
         from app.config import Settings
+        from app.v8_env import develop_env
 
         for k, v in {"VERSES": json.dumps({VERSE: [PLANET]}), "WEBHOOK_SECRET": "s", "API_BASE": "https://d.example",
                      "OWNER_TOKEN": "t", "GAME_ORIGINS": json.dumps([DEV_ORIGIN])}.items():
             monkeypatch.setenv(f"API_V8_DEVELOP_{k}", v)
         s = Settings()
-        assert (s.v8_develop_verses, s.v8_develop_game_origins) == ({VERSE: [PLANET]}, [DEV_ORIGIN])
         assert (s.v8_develop_webhook_secret, s.v8_develop_api_base, s.v8_develop_owner_token) == ("s", "https://d.example", "t")
+        for k in ("v8_develop_verses", "v8_develop_game_origins", "v8_develop_webhook_secret", "v8_develop_api_base",
+                  "v8_develop_owner_token"):
+            monkeypatch.setattr(base_config, k, getattr(s, k))
+        assert develop_env().verses == {VERSE: [PLANET]}
+
+    # 빈 값·깨진 JSON·맨 주소·모양이 틀린 JSON. 예전에는 Settings() 가 SettingsError 로 iap-api 전체 기동을 막았다.
+    BAD_VALUES = [
+        pytest.param("VERSES", "", id="verses-empty"), pytest.param("VERSES", "{bad", id="verses-broken-json"),
+        pytest.param("VERSES", "   ", id="verses-blank"), pytest.param("VERSES", json.dumps([VERSE]), id="verses-array"),
+        pytest.param("VERSES", json.dumps({VERSE: PLANET}), id="verses-planet-not-list"),
+        pytest.param("VERSES", json.dumps({VERSE: [1]}), id="verses-planet-not-string"),
+        pytest.param("VERSES", "[" * 100000, id="verses-too-deep"),
+        pytest.param("GAME_ORIGINS", "", id="origins-empty"), pytest.param("GAME_ORIGINS", DEV_ORIGIN, id="origins-bare-url"),
+        pytest.param("GAME_ORIGINS", "[bad", id="origins-broken-json"),
+        pytest.param("GAME_ORIGINS", json.dumps(DEV_ORIGIN), id="origins-json-string"),
+        pytest.param("GAME_ORIGINS", json.dumps({DEV_ORIGIN: True}), id="origins-object"),
+        pytest.param("GAME_ORIGINS", json.dumps([]), id="origins-empty-array"),
+        pytest.param("GAME_ORIGINS", json.dumps([1]), id="origins-not-string"),
+    ]
+
+    @pytest.mark.parametrize("key,raw", BAD_VALUES)
+    def test_bad_values_do_not_stop_boot(self, monkeypatch, key, raw):
+        """값 모양이 틀려도 설정 읽기(기동)는 성공한다."""
+        from app.config import Settings
+
+        for k, v in {"VERSES": json.dumps({VERSE: [PLANET]}), "WEBHOOK_SECRET": "s", "API_BASE": "https://d.example",
+                     "OWNER_TOKEN": "t", "GAME_ORIGINS": json.dumps([DEV_ORIGIN]), key: raw}.items():
+            monkeypatch.setenv(f"API_V8_DEVELOP_{k}", v)
+        assert getattr(Settings(), f"v8_develop_{key.lower()}") == raw
+
+    @pytest.mark.parametrize("key,raw", BAD_VALUES)
+    def test_bad_values_turn_only_develop_off(self, client, db_session, both, servers, monkeypatch, caplog, key, raw):
+        """develop 만 꺼지고 이유가 [V8_ENV] 로 남는다(값은 안 찍는다). 운영 V8 주문·알림·CORS 는 그대로."""
+        import logging
+
+        from app.v8_env import active_envs, cors_origins, develop_problem, log_develop_status
+
+        monkeypatch.setattr(both, f"v8_develop_{key.lower()}", raw)
+        assert [e.name for e in active_envs()] == [""]
+        problem = develop_problem()
+        assert f"API_V8_DEVELOP_{key}" in problem
+        assert DEV_ORIGIN not in problem and VERSE not in problem and DEV_SECRET not in problem
+        assert cors_origins() == [PROD_ORIGIN, DEV_ORIGIN]  # 기존 목록 그대로(develop 몫은 안 더해진다)
+        log = logging.getLogger("test-v8-env")
+        with caplog.at_level(logging.INFO, logger="test-v8-env"):
+            log_develop_status(log)
+        lines = [r.getMessage() for r in caplog.records if "[V8_ENV]" in r.getMessage()]
+        assert lines and all("OFF" in m and f"API_V8_DEVELOP_{key}" in m for m in lines), lines
+        assert all(raw.strip() not in m for m in lines if raw.strip() and len(raw.strip()) > 2)
+        # 운영 V8 은 그대로 — 출처 없는 주문도, 운영 출처 주문도 기본 환경, 운영 비밀 알림은 지급
+        p = make_product(db_session)
+        oid = intent(client, p, PROD_ORIGIN).json()["orderId"]
+        assert order(db_session, oid).verse_id == VERSE
+        servers[0].sale(p.google_sku)
+        assert webhook(client, DEV_SECRET, p.google_sku, ref=oid).status_code == 401
+        assert webhook(client, SECRET, p.google_sku, ref=oid).json()["result"] == "delivered"
+        assert servers[1].requests == []
 
     def test_secrets_not_in_repr(self, both):
         from app.v8_env import develop_env

@@ -95,6 +95,47 @@ _DEVELOP_REQUIRED = ("v8_develop_webhook_secret", "v8_develop_api_base", "v8_dev
                      "v8_develop_game_origins")
 
 
+def _is_verses(value) -> bool:
+    return isinstance(value, dict) and bool(value) and all(
+        isinstance(k, str) and k.strip() and isinstance(v, list) and all(isinstance(p, str) for p in v)
+        for k, v in value.items())
+
+
+def _is_origins(value) -> bool:
+    return isinstance(value, list) and all(isinstance(o, str) for o in value) and bool(_origins(value))
+
+
+_JSON_SETTINGS = {
+    "v8_develop_verses": (_is_verses, 'a JSON object like {"<verseId>": ["0x<planet>"]}'),
+    "v8_develop_game_origins": (_is_origins, 'a JSON array of origins like ["https://<verseId>.dev.verse8.games"]'),
+}
+
+
+def _parse_json_setting(name: str):
+    """JSON 문자열 설정 → (값, None) 또는 (None, 이유). 이유에는 설정 이름만 담고 값은 담지 않는다."""
+    env_name = f"API_{name.upper()}"
+    raw = getattr(config, name)
+    if not isinstance(raw, str) or not raw.strip():
+        return None, f"missing {env_name}"
+    try:
+        value = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None, f"{env_name} is not valid JSON"
+    check, shape = _JSON_SETTINGS[name]
+    if not check(value):
+        return None, f"{env_name} must be {shape}"
+    return value, None
+
+
+def _develop_verses() -> dict:
+    return _parse_json_setting("v8_develop_verses")[0] or {}
+
+
+def _develop_game_origins() -> list[str]:
+    """해석에 실패하면 빈 목록 — develop 출처가 없는 것과 같다(예전 동작)."""
+    return _parse_json_setting("v8_develop_game_origins")[0] or []
+
+
 def develop_problem() -> Optional[str]:
     """develop 이 켜지지 않는 이유(값은 담지 않는다). 켜져 있으면 None."""
     if config.stage in PROD_STAGES:
@@ -102,6 +143,9 @@ def develop_problem() -> Optional[str]:
     missing = [n for n in _DEVELOP_REQUIRED if not getattr(config, n)]
     if missing:
         return "missing " + ", ".join(f"API_{n.upper()}" for n in missing)
+    bad = [p for p in (_parse_json_setting(n)[1] for n in _JSON_SETTINGS) if p]
+    if bad:
+        return "; ".join(bad)
     if hmac.compare_digest(config.v8_develop_webhook_secret.encode(), (config.v8_webhook_secret or "").encode()):
         return "webhook secret is the same as the default environment"  # 서명으로 환경을 가를 수 없다
     if config.v8_develop_api_base.rstrip("/").lower() == config.v8_api_base.rstrip("/").lower():
@@ -112,7 +156,7 @@ def develop_problem() -> Optional[str]:
 def develop_env() -> Optional[V8Env]:
     if develop_problem():
         return None
-    return V8Env(name=DEVELOP, verses=config.v8_develop_verses,
+    return V8Env(name=DEVELOP, verses=_develop_verses(),
                  game_token_signer=config.v8_develop_game_token_signer or config.v8_game_token_signer,
                  webhook_secret=config.v8_develop_webhook_secret, api_base=config.v8_develop_api_base,
                  owner_token=config.v8_develop_owner_token, allowed_stages=DEVELOP_STAGES)
@@ -139,7 +183,7 @@ class UnknownOrigin(Exception):
 
 def env_for_origin(origin: Optional[str]) -> V8Env:
     """주문 요청의 출처로 환경을 정한다. 추가 환경 설정이 없으면(메인넷 포함) 출처를 보지 않고 기본 — 예전과 같다."""
-    develop_origins = _origins(config.v8_develop_game_origins)
+    develop_origins = _origins(_develop_game_origins())
     if config.stage in PROD_STAGES or not develop_origins:
         return default_env()
     o = (origin or "").strip().rstrip("/").lower()
@@ -157,7 +201,7 @@ def cors_origins() -> list[str]:
     """게임 출처 CORS — 기존 목록 + 켜져 있는 develop 출처."""
     out = list(config.v8_cors_origins)
     if develop_env() is not None:
-        out += [o for o in config.v8_develop_game_origins if o not in out]
+        out += [o for o in _develop_game_origins() if o not in out]
     return out
 
 
