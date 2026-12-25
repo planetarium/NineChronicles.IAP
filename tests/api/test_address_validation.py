@@ -103,7 +103,10 @@ class FakeSession:
         self.scalar_calls += 1
         return self._scalars.pop(0) if self._scalars else None
 
-    def execute(self, *_a, **_kw):
+    def execute(self, stmt=None, *_a, **_kw):
+        # `get_mileage` 는 행이 없으면 INSERT … ON CONFLICT 뒤 다시 읽는다 — 그 SELECT 에 새 행을 준다.
+        if getattr(stmt, "is_insert", False) and stmt.table.name == "mileage":
+            self._scalars.insert(0, Mileage(agent_addr=AGENT, mileage=0))
         return None
 
     def add(self, obj):

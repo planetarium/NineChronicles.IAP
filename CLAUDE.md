@@ -71,6 +71,7 @@ Nine Chronicles 인앱결제(IAP) 백엔드. 스토어 영수증을 검증하고
 - `GET /api/admin/user-receipts/non-pass-amount`
 - `GET /api/admin/stats/product-sales?year=YYYY&month=MM` — **월간 토큰 판매량 집계** (UTC 기준, mainnet 행성만). 응답: `{ planets: { odin: [TokenSales], heimdall: [...] } }`. 최근에 추가됨 (PR #466)
 - `POST /api/admin/r2/product` · `POST /api/admin/s3/product` — 상품 이미지 업로드
+- `POST /api/admin/r2/images` · `POST /api/admin/s3/images` — 상품 이미지 일괄 업로드. 투명한 부분이 없는 PNG 는 올릴 때 JPG 로 압축한다(이름은 `.png` 그대로, [image.py](apps/api/app/utils/image.py))
 
 ### V8 VX 결제 ([v8.py](apps/api/app/api/v8.py)) — Verse8 플랫폼 안 9c 웹 게임
 - `POST /api/v8/intent` — 결제 전 주문(`v8_order`). 인증 `X-V8-Auth`(g2-sync 게임 토큰, 서명자 `API_V8_GAME_TOKEN_SIGNER` — V8 계정만 증명) + `Authorization`(요청자 증명 — 9c agent 의 ES256K 유저 토큰, [requester_auth.py](apps/api/app/requester_auth.py). **무료·마일리지 상품은 설정과 무관하게 늘 강제**(없으면 401 `REQUESTER_UNAUTHORIZED`, 남의 키 403 `REQUESTER_FORBIDDEN`), 유료는 `require_requester_auth_for_purchase` 설정을 따름). 결제 전에 아바타가 agent 의 유도 주소인지(400 `AVATAR_NOT_DERIVED`)·노드상 그 agent 소유인지(403 `AVATAR_NOT_OWNED`/400 `AVATAR_NOT_FOUND`/조회 실패 503 `AVATAR_LOOKUP_FAILED`) 강제(유료 포함), 상품·기간·게임 상점 카탈로그(켜진 카테고리 + 현금 카탈로그 — [catalog.py](apps/api/app/catalog.py), `GET /api/product` 와 같은 기준, 밖이면 `NOT_IN_CATALOG`)·요구 레벨·한도(지급과 같은 기준 — 시즌패스는 account_limit 만 아바타 기준, 그 밖은 하루·주간·누적 에이전트 기준)·고정 SKU 시즌패스 아바타당 시즌당 1회(`count_granted_for_avatar`, 시즌 못 정하면 503 `SEASON_UNAVAILABLE`/400 `NOT_BUYABLE`)·같은 (V8 계정, 상품) 대기 주문 1개(5분). 무료·마일리지 상품은 여기서 바로 지급(store=V8)

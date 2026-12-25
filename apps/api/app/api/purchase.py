@@ -22,6 +22,7 @@ from shared.enums import (
     Store,
     TxStatus,
 )
+from shared.models.mileage import Mileage
 from shared.models.product import Price, Product, fixed_pass_kind, is_season_pass_product
 from shared.models.purchase_signal import PurchaseSignal
 from shared.models.receipt import Receipt
@@ -73,6 +74,7 @@ from app.utils import (
     create_season_pass_jwt,
     get_mileage,
     get_purchase_count,
+    lock_mileage,
     upsert_mileage,
 )
 
@@ -655,6 +657,16 @@ def check_purchase_limit(
         )
 
     return receipt
+
+
+def check_enough_mileage(
+    sess, receipt: Receipt, product: Product, mileage: Mileage
+) -> None:
+    if mileage.mileage < product.mileage_price:
+        receipt.status = ReceiptStatus.NOT_ENOUGH_MILEAGE
+        msg = f"{mileage.mileage} is not enough to buy product {product.id}: {product.mileage_price} required"
+        receipt.msg = msg
+        raise_error(sess, receipt, ValueError(msg))
 
 
 @router.get("/invalid-receipt-count", response_model=int)
@@ -1993,14 +2005,15 @@ def mileage_product(
     # Fetch and validate mileage
     target_mileage = get_mileage(sess, receipt_data.agentAddress)
 
-    if target_mileage.mileage < product.mileage_price:
-        receipt.status = ReceiptStatus.NOT_ENOUGH_MILEAGE
-        msg = f"{target_mileage.mileage} is not enough to buy product {product.id}: {product.mileage_price} required"
-        receipt.msg = msg
-        raise_error(sess, receipt, ValueError(msg))
+    check_enough_mileage(sess, receipt, product, target_mileage)
 
     # Required level
     receipt = check_required_level(sess, receipt, product)
+
+    # 레벨 조회(노드 왕복)가 끝난 뒤에 잠그고 잔액을 다시 본다. 여기부터 commit 까지는 DB 작업만 한다.
+    #   구매 한도도 이 잠금 안에서 센다. 거절(raise_error)은 commit 하므로 잠금도 함께 풀린다.
+    lock_mileage(sess, target_mileage)
+    check_enough_mileage(sess, receipt, product, target_mileage)
 
     # Purchase Limit
     if product.daily_limit:

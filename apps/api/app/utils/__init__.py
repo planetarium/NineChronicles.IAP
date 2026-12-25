@@ -12,6 +12,7 @@ from shared.models.product import Product
 from shared.models.receipt import Receipt
 from shared.utils.address import format_addr
 from sqlalchemy import Date, case, cast, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.sql.functions import count
 
 from app.config import config
@@ -263,13 +264,27 @@ def get_mileage(sess, agent_addr: str) -> Mileage:
     agent_addr = format_addr(agent_addr)
     # UPDATE: mileage has been merge across planets. Use one without planet_id.
     #  Merged mileage has planet_id as None. Others are historical data.
-    mileage = sess.scalar(select(Mileage).where(Mileage.agent_addr == agent_addr))
+    stmt = select(Mileage).where(Mileage.agent_addr == agent_addr)
+    mileage = sess.scalar(stmt)
     if not mileage:
-        mileage = Mileage(agent_addr=agent_addr, mileage=0)
-        sess.add(mileage)
+        # 같은 agent 의 첫 요청이 겹치면 다른 요청이 만든 행을 그대로 쓴다.
+        sess.execute(
+            pg_insert(Mileage)
+            .values(agent_addr=agent_addr, mileage=0)
+            .on_conflict_do_nothing()
+        )
         sess.commit()
-        sess.refresh(mileage)
+        mileage = sess.scalar(stmt)
     return mileage
+
+
+def lock_mileage(sess, mileage: Mileage) -> None:
+    """Mileage 행을 트랜잭션이 끝날 때까지 잠그고 값을 최신으로 다시 읽는다.
+
+    잔액을 바꾸는 쪽(구매·적립)은 모두 이걸 거친 값에서 더하고 뺀다. 잠근 뒤에는 외부 호출(노드·
+    스토어·시즌패스) 없이 바로 commit 할 것 — 같은 agent 의 다른 요청이 그동안 기다린다.
+    """
+    sess.refresh(mileage, with_for_update=True)
 
 
 def upsert_mileage(
@@ -283,11 +298,12 @@ def upsert_mileage(
     :param sess: SQLAlchemy session to use DB.
     :param product: Product to purchase.
     :param receipt: Receipt to write history.
-    :param mileage: Target mileage instance to store mileage data.
+    :param mileage: Target mileage instance to store mileage data. Must be locked by `lock_mileage` already.
     :return: Updated receipt instance.
     """
     if mileage is None:
         mileage = get_mileage(sess, receipt.agent_addr)
+        lock_mileage(sess, mileage)
     target_mileage = product.mileage or 0
     if receipt.planet_id in (PlanetID.THOR, PlanetID.THOR_INTERNAL):
         target_mileage *= 2
